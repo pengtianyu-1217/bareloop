@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>mini agent · 会话 / 记忆 / 笔记本 架构整理</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&family=Noto+Serif+SC:wght@400;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --color-paper:       #f5f5f5;
+      --color-paper-2:     #ececec;
+      --color-ink:         #2d3142;
+      --color-muted:       #4f5d75;
+      --color-soft:        #7a8399;
+      --color-rule:        rgba(45,49,66,0.12);
+      --color-accent:      #eb6c36;
+      --color-accent-tint: rgba(235,108,54,0.08);
+      --color-link:        #2e5aa8;
+      --font-sans:   'Geist', 'Noto Sans SC', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
+      --font-serif:  'Instrument Serif', 'Noto Serif SC', 'Songti SC', 'SimSun', serif;
+      --font-mono:   'Geist Mono', ui-monospace, Consolas, Menlo, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      min-height: 100vh;
+      padding: 3rem 2rem;
+      color: var(--color-ink);
+    }
+
+    .container { max-width: 1200px; margin: 0 auto; }
+
+    .header { margin-bottom: 2rem; }
+
+    .header-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.75rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.75rem, 3vw + 1rem, 2.5rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 0.5rem;
+    }
+
+    .subtitle {
+      font-size: 1rem;
+      line-height: 1.6;
+      color: var(--color-muted);
+      max-width: 60ch;
+    }
+
+    h2 {
+      font-family: var(--font-sans);
+      font-size: 0.95rem;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      color: var(--color-ink);
+      margin: 2.5rem 0 0.75rem;
+      padding-bottom: 0.5rem;
+      border-bottom: 1px solid var(--color-rule);
+    }
+
+    h2 .num {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      color: var(--color-soft);
+      margin-right: 0.6rem;
+      letter-spacing: 0.08em;
+    }
+
+    p.note {
+      font-size: 0.85rem;
+      line-height: 1.65;
+      color: var(--color-muted);
+      margin-bottom: 0.9rem;
+      max-width: 78ch;
+    }
+
+    .diagram-container { background: transparent; border: none; padding: 0; overflow-x: auto; }
+    svg { width: 100%; min-width: 900px; display: block; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.82rem;
+      line-height: 1.6;
+      background: #ffffff;
+      border: 1px solid var(--color-rule);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+
+    th, td {
+      text-align: left;
+      vertical-align: top;
+      padding: 0.7rem 0.9rem;
+      border-bottom: 1px solid rgba(45,49,66,0.08);
+    }
+
+    th {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 500;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--color-soft);
+      background: rgba(45,49,66,0.02);
+      white-space: nowrap;
+    }
+
+    tr:last-child td { border-bottom: none; }
+    td.lead { font-weight: 600; color: var(--color-ink); white-space: nowrap; }
+    td { color: var(--color-muted); }
+
+    code, .mono {
+      font-family: var(--font-mono);
+      font-size: 0.78em;
+      background: rgba(45,49,66,0.05);
+      border-radius: 3px;
+      padding: 0.05em 0.3em;
+      color: var(--color-ink);
+    }
+
+    pre {
+      background: #ffffff;
+      border: 1px solid var(--color-rule);
+      border-radius: 6px;
+      padding: 1rem 1.25rem;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      line-height: 1.7;
+      color: var(--color-ink);
+    }
+    pre code { background: none; padding: 0; font-size: inherit; }
+
+    .cards {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr 0.85fr;
+      gap: 1rem;
+      margin-top: 1rem;
+    }
+
+    .card {
+      background: #ffffff;
+      border-radius: 6px;
+      border: 1px solid var(--color-rule);
+      padding: 1.25rem;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      margin-bottom: 0.875rem;
+      padding-bottom: 0.875rem;
+      border-bottom: 1px solid rgba(45,49,66,0.08);
+    }
+
+    .card-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+    .card-dot.ink { background: var(--color-ink); }
+    .card-dot.muted { background: var(--color-muted); }
+    .card-dot.coral { background: var(--color-accent); }
+
+    .card h3 { font-size: 0.875rem; font-weight: 600; color: var(--color-ink); }
+
+    .card ol, .card ul { list-style: none; color: var(--color-muted); font-size: 0.8125rem; line-height: 1.6; }
+    .card li { margin-bottom: 0.45rem; padding-left: 1.1rem; position: relative; }
+    .card ol { counter-reset: step; }
+    .card ol li { counter-increment: step; }
+    .card ol li::before {
+      content: counter(step);
+      position: absolute; left: 0; top: 0.1rem;
+      font-family: var(--font-mono); font-size: 0.68rem; color: var(--color-soft);
+    }
+    .card ul li::before {
+      content: '—'; position: absolute; left: 0; color: rgba(45,49,66,0.25); font-size: 0.75rem;
+    }
+
+    .footer {
+      margin-top: 2.5rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid rgba(45,49,66,0.10);
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      letter-spacing: 0.04em;
+      color: var(--color-soft);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    @media (max-width: 860px) { .cards { grid-template-columns: 1fr; } body { padding: 2rem 1.25rem; } }
+  </style>
+</head>
+<body>
+  <div class="container">
+
+    <div class="header">
+      <p class="header-eyebrow">Architecture · 2026-12-09</p>
+      <h1>mini agent：会话、记忆与笔记本</h1>
+      <p class="subtitle">目标架构。三层存储各管一件事，上下文只由一处装配：会话给摘要和最近几轮，记忆给一份小索引，笔记本留在磁盘上按需读回。</p>
+    </div>
+
+    <h2><span class="num">01</span>改造前的三个断点</h2>
+    <table>
+      <thead>
+        <tr><th>层</th><th>现在怎么做</th><th>证据</th><th>后果</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="lead">会话</td>
+          <td>只有一个活的 <code>.mini/session.json</code>，每一步整份重写；<code>/new</code> 只是把文件改名归档。</td>
+          <td><code>mini/agent.js</code> 的 load / save / newSession；<code>mini/repl.js</code> 只有 <code>/new</code> <code>/sessions</code> <code>/exit</code>。</td>
+          <td>归档后恢复不了，没有标题和搜索，上下文只增不减：一次 34 条消息的会话已经是 34 KB。</td>
+        </tr>
+        <tr>
+          <td class="lead">记忆</td>
+          <td>只活在提示词里："把长期结论写进 memory.md"。</td>
+          <td><code>buildSystemPrompt</code> 不注入任何记忆内容；<code>finish</code> 不触发任何写入。</td>
+          <td><code>notebook/memory.md</code> 从来没被创建过，跨会话记忆实际为零。</td>
+        </tr>
+        <tr>
+          <td class="lead">笔记本</td>
+          <td>长期记忆、当天计划、中间产物混在一个文件夹。</td>
+          <td><code>notebook_list</code> 只列根目录文件，日期目录看不见；<code>notebook_write</code> 只能整份覆盖。</td>
+          <td>更新一条进度要重写整个文件；和 <code>workspace/日期</code> 的日期概念重复。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2><span class="num">02</span>目标架构</h2>
+    <p class="note">橙色是这次改动最大的两处：上下文装配和长期记忆。笔记本刻意没有连向上下文的箭头——它不再自动进上下文。图里画的是目标状态：工具层会比现在多出 memory_* 和 notebook_append。</p>
+    <div class="diagram-container">
+      <svg viewBox="0 0 1120 664" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mini-arch-title mini-arch-desc">
+        <title id="mini-arch-title">mini agent 目标架构：会话、记忆与笔记本</title>
+        <desc id="mini-arch-desc">终端把用户输入交给 Agent 主循环，主循环每次调用前由上下文装配从会话日志取摘要和最近几轮、从长期记忆取索引，组装后发给模型；模型返回后主循环调用工具层，工具层写工作区、笔记本和长期记忆，主循环把每一步追加进会话日志。</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/>
+          </marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/>
+          </marker>
+        </defs>
+
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+        <!-- ── 连线（先画，压在方框下面）──────────────────────────── -->
+        <line x1="220" y1="132" x2="300" y2="132" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="500" y1="132" x2="600" y2="132" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="820" y1="132" x2="900" y2="132" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <path d="M 990,96 V 64 Q 990,56 982,56 H 408 Q 400,56 400,64 V 96" fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <path d="M 340,168 V 232 Q 340,240 332,240 H 208 Q 200,240 200,248 V 300" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="460" y1="168" x2="460" y2="300" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="620" y1="300" x2="620" y2="168" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="760" y1="480" x2="760" y2="168" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M 300,372 V 422 Q 300,430 308,430 H 632 Q 640,430 640,438 V 480" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="120" y1="372" x2="120" y2="480" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="260" y1="372" x2="260" y2="480" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- ── 连线标签（带底色遮罩，离线 6px）────────────────────── -->
+        <rect x="232" y="110" width="56" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="260" y="122" fill="#4f5d75" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">用户输入</text>
+
+        <rect x="516" y="110" width="68" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="550" y="122" fill="#4f5d75" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">取上下文</text>
+
+        <rect x="838" y="110" width="44" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="860" y="122" fill="#2e5aa8" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">发请求</text>
+
+        <rect x="636" y="34" width="128" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="700" y="46" fill="#2e5aa8" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">流式回复 · 工具调用</text>
+
+        <rect x="242" y="218" width="56" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="270" y="230" fill="#4f5d75" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">执行调用</text>
+
+        <rect x="468" y="226" width="56" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="472" y="238" fill="#4f5d75" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif">追加事件</text>
+
+        <rect x="628" y="226" width="112" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="632" y="238" fill="#4f5d75" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif">摘要 + 最近 N 轮</text>
+
+        <rect x="696" y="392" width="56" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="752" y="404" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="end">注入索引</text>
+
+        <rect x="442" y="408" width="56" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="470" y="420" fill="#4f5d75" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">晋升事实</text>
+
+        <rect x="128" y="392" width="56" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="132" y="404" fill="#4f5d75" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif">追加进度</text>
+
+        <rect x="196" y="392" width="56" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="252" y="404" fill="#4f5d75" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="end">读写产物</text>
+
+        <!-- ── 第一行：输入 → 循环 → 装配 → 模型 ─────────────────── -->
+        <rect x="40" y="96" width="180" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="96" width="180" height="72" rx="6" fill="rgba(79,93,117,0.10)" stroke="#7a8399" stroke-width="1"/>
+        <rect x="48" y="104" width="24" height="12" rx="2" fill="transparent" stroke="rgba(122,131,153,0.40)" stroke-width="0.8"/>
+        <text x="60" y="113" fill="#7a8399" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">TTY</text>
+        <text x="130" y="136" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">用户终端</text>
+        <text x="130" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">readline · repl.js</text>
+
+        <rect x="300" y="96" width="200" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="300" y="96" width="200" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="308" y="104" width="28" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="322" y="113" fill="#2d3142" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">LOOP</text>
+        <text x="400" y="136" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">Agent 主循环</text>
+        <text x="400" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">agent.js · run loop</text>
+
+        <rect x="600" y="96" width="220" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="600" y="96" width="220" height="72" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+        <rect x="608" y="104" width="44" height="12" rx="2" fill="transparent" stroke="rgba(235,108,54,0.50)" stroke-width="0.8"/>
+        <text x="630" y="113" fill="#eb6c36" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">CONTEXT</text>
+        <text x="710" y="136" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">上下文装配</text>
+        <text x="710" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">system + memory + history</text>
+
+        <rect x="900" y="96" width="180" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="900" y="96" width="180" height="72" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+        <rect x="908" y="104" width="24" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.30)" stroke-width="0.8"/>
+        <text x="920" y="113" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">API</text>
+        <text x="990" y="136" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">模型接口</text>
+        <text x="990" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">chat/completions · SSE</text>
+
+        <!-- ── 第二行：工具层 + 会话日志 ──────────────────────────── -->
+        <rect x="40" y="300" width="320" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="300" width="320" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="48" y="308" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="64" y="317" fill="#2d3142" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">TOOLS</text>
+        <text x="200" y="340" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">工具层</text>
+        <text x="200" y="356" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">shell · file · notebook_* · memory_*</text>
+
+        <rect x="420" y="300" width="220" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="420" y="300" width="220" height="72" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="428" y="308" width="44" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="450" y="317" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">SESSION</text>
+        <text x="530" y="340" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">会话日志</text>
+        <text x="530" y="356" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">.mini/sessions/&lt;id&gt;.jsonl</text>
+
+        <!-- ── 第三行：磁盘上的三个目录 ────────────────────────────── -->
+        <rect x="40" y="480" width="180" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="480" width="180" height="72" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="48" y="488" width="48" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="72" y="497" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">NOTEBOOK</text>
+        <text x="130" y="520" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">目标笔记</text>
+        <text x="130" y="536" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">notebook/&lt;date&gt;-&lt;goal&gt;/</text>
+
+        <rect x="240" y="480" width="220" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="240" y="480" width="220" height="72" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="248" y="488" width="56" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="276" y="497" fill="#4f5d75" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">WORKSPACE</text>
+        <text x="350" y="520" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">工作区产物</text>
+        <text x="350" y="536" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">workspace/&lt;date&gt;/</text>
+
+        <rect x="600" y="480" width="220" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="600" y="480" width="220" height="72" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+        <rect x="608" y="488" width="40" height="12" rx="2" fill="transparent" stroke="rgba(235,108,54,0.50)" stroke-width="0.8"/>
+        <text x="628" y="497" fill="#eb6c36" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">MEMORY</text>
+        <text x="710" y="520" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif" text-anchor="middle">长期记忆</text>
+        <text x="710" y="536" fill="#4f5d75" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle">memory/MEMORY.md + topics/</text>
+
+        <!-- ── 图例：底部横条 ─────────────────────────────────────── -->
+        <line x1="40" y1="588" x2="1080" y2="588" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+        <text x="40" y="622" fill="#7a8399" font-size="12" font-weight="500" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif">图例</text>
+
+        <rect x="100" y="612" width="14" height="10" rx="2" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="122" y="622" fill="#4f5d75" font-size="12" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif">进程内组件</text>
+
+        <rect x="230" y="612" width="14" height="10" rx="2" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="252" y="622" fill="#4f5d75" font-size="12" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif">磁盘存储</text>
+
+        <rect x="350" y="612" width="14" height="10" rx="2" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+        <text x="372" y="622" fill="#4f5d75" font-size="12" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif">这次改动的重点</text>
+
+        <rect x="510" y="612" width="14" height="10" rx="2" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+        <text x="532" y="622" fill="#4f5d75" font-size="12" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif">外部服务</text>
+
+        <line x1="630" y1="617" x2="654" y2="617" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <text x="662" y="622" fill="#4f5d75" font-size="12" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif">读写 / 调用</text>
+
+        <line x1="780" y1="617" x2="804" y2="617" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <text x="812" y="622" fill="#4f5d75" font-size="12" font-family="'Geist','Noto Sans SC','Microsoft YaHei',sans-serif">模型往返</text>
+      </svg>
+    </div>
+
+    <h2><span class="num">03</span>三层各管一件事</h2>
+    <table>
+      <thead>
+        <tr><th></th><th>会话 Session</th><th>记忆 Memory</th><th>笔记本 Notebook</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="lead">是什么</td>
+          <td>这次对话说过的话，包括工具结果</td>
+          <td>换个会话、换个项目仍然成立的少量事实</td>
+          <td>当前目标的目标、步骤、进度和中间结论</td>
+        </tr>
+        <tr>
+          <td class="lead">生命周期</td>
+          <td>一次对话</td>
+          <td>长期，但有上限，超了要合并</td>
+          <td>一个目标，结束后只读</td>
+        </tr>
+        <tr>
+          <td class="lead">谁写</td>
+          <td>程序自动追加，模型不写</td>
+          <td>只有"晋升"才写：finish 的 memory 参数，或 <code>/remember</code></td>
+          <td>模型写：plan.md 可整份重写，log.md 只追加</td>
+        </tr>
+        <tr>
+          <td class="lead">进上下文</td>
+          <td>一段摘要 + 最近 K 轮原文</td>
+          <td>MEMORY.md 索引每次注入；topics/ 按需读</td>
+          <td>不自动进，模型需要时自己读回</td>
+        </tr>
+        <tr>
+          <td class="lead">上限</td>
+          <td>上下文有硬上限，超了就折叠成摘要</td>
+          <td>索引不超过 40 行 / 2 KB</td>
+          <td>不设上限，反正只在磁盘上</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2><span class="num">04</span>四个关键流程</h2>
+    <div class="cards">
+      <div class="card">
+        <div class="card-header"><span class="card-dot ink"></span><h3>会话开始</h3></div>
+        <ol>
+          <li>读 <code>.mini/current</code> 拿到当前会话 id，打开对应的 jsonl。</li>
+          <li>装配上下文：系统提示 + MEMORY.md 全文 + 摘要事件 + 最近 K 轮原文。</li>
+          <li>提示"已恢复 N 条"或"新会话"。</li>
+        </ol>
+      </div>
+      <div class="card">
+        <div class="card-header"><span class="card-dot muted"></span><h3>每一步</h3></div>
+        <ol>
+          <li>模型回复、每个工具结果，各自追加一行到 jsonl。</li>
+          <li>工具输出超过 2000 字符的，落盘到工作区，上下文里只留路径和前 200 字。</li>
+          <li>不再整份重写文件。</li>
+        </ol>
+      </div>
+      <div class="card">
+        <div class="card-header"><span class="card-dot coral"></span><h3>压缩与收尾</h3></div>
+        <ol>
+          <li>估算超过阈值（默认 24k tokens）：把最近 8 轮之前的历史交给模型压成一段摘要，追加一条 summary 事件；文件保留完整历史。</li>
+          <li>finish：模型给出完成摘要，并填 memory 数组——值得长期记住的事实，每条一句话，没有就传空数组。</li>
+          <li>程序把事实写进记忆索引（超 40 条 / 2 KB 就整批拒绝，让模型先合并），再给会话记一条 goal_done 事件。</li>
+        </ol>
+      </div>
+    </div>
+
+    <h2><span class="num">05</span>目录长这样</h2>
+<pre><code>porject-1/
+├─ mini/                      代码
+├─ memory/                    长期记忆，人可以直接改
+│  ├─ MEMORY.md               索引，每次注入上下文，硬上限 40 行
+│  └─ topics/&lt;主题&gt;.md         展开的细节，索引里留一行描述，按需读
+├─ notebook/                  目标笔记，一个目标一个目录
+│  └─ 2026-12-09-donut/
+│     ├─ plan.md              目标 + 步骤 + 进度，可整份重写
+│     └─ log.md               只追加
+├─ workspace/&lt;日期&gt;/          产物和大的中间结果
+│  └─ tool-output/           超过 2000 字符的工具输出，自动落盘
+└─ .mini/
+   ├─ current                 当前会话 id
+   └─ sessions/&lt;id&gt;.jsonl     追加式完整历史，首行是 meta</code></pre>
+
+    <h2><span class="num">06</span>迁移四步，每步都能单独跑</h2>
+    <p class="note">这四步已经落地：会话日志在 <code>mini/session.js</code>，记忆在 <code>mini/memory.js</code>，工具在 <code>mini/tools.js</code>，命令在 <code>mini/repl.js</code>。保留轮数和压缩阈值可以用环境变量 <code>MINI_KEEP_ROUNDS</code>、<code>MINI_COMPACT_TOKENS</code> 调；第一次启动会自动把旧的 <code>session.json</code> 和归档转成新格式。</p>
+    <table>
+      <thead>
+        <tr><th>步</th><th>改什么</th><th>动到哪</th><th>做完的效果</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="lead">1 · 会话</td>
+          <td>整份重写改成追加日志；加 <code>/sessions</code>（带编号）<code>/resume</code>（编号或 id）<code>/peek</code> <code>/history</code> <code>/rename</code> <code>/attach</code>；旧的 session.json 一次性转成 jsonl。</td>
+          <td><code>agent.js</code> 的 load / save / newSession / listSessions，<code>repl.js</code> 的命令</td>
+          <td>历史可恢复、可命名，上下文不再只增不减的隐患先有落点</td>
+        </tr>
+        <tr>
+          <td class="lead">2 · 记忆</td>
+          <td>新建 <code>memory/MEMORY.md</code> 并在启动时注入；加 <code>memory_read</code> <code>memory_write</code>；finish 后追问晋升。</td>
+          <td><code>agent.js</code> 的提示词装配，<code>tools.js</code>，finish 分支</td>
+          <td>长期记忆第一次真的存在，并且自动进上下文</td>
+        </tr>
+        <tr>
+          <td class="lead">3 · 笔记本</td>
+          <td><code>notebook_list</code> 改成递归；加 <code>notebook_append</code>；目录名从"日期"改成"日期-目标"。</td>
+          <td><code>tools.js</code>，提示词里的笔记本说明</td>
+          <td>更新进度只写一行；日期目录里的东西列得出来</td>
+        </tr>
+        <tr>
+          <td class="lead">4 · 压缩</td>
+          <td>加 token 估算、summary 事件和 <code>/compact</code>。</td>
+          <td><code>agent.js</code> 的上下文装配</td>
+          <td>长会话有上限，文件仍然是完整历史</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2><span class="num">07</span>刻意不做的事</h2>
+    <div class="cards">
+      <div class="card">
+        <div class="card-header"><span class="card-dot ink"></span><h3>不上向量检索和数据库</h3></div>
+        <ul>
+          <li>记忆总量本来就小，一份索引加按需读已经够用。</li>
+          <li>多一个 sqlite 或向量库，就多一套要维护的东西。</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header"><span class="card-dot muted"></span><h3>不做后台整理进程</h3></div>
+        <ul>
+          <li>记忆超上限时，在 finish 时让模型合并一次就够了。</li>
+          <li>需要的时候你也可以直接打开文件改。</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header"><span class="card-dot coral"></span><h3>不让笔记本自动进上下文</h3></div>
+        <ul>
+          <li>笔记越详细越容易把上下文撑爆，这是现在最大的浪费。</li>
+          <li>模型需要时用 notebook_read 读回，读的是文件而不是记忆。</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>mini agent · 会话 / 记忆 / 笔记本 架构整理 · 仅设计，未改代码</span>
+      <span>2026-12-09 · 默认配色，未做品牌定制</span>
+    </div>
+
+  </div>
+</body>
+</html>

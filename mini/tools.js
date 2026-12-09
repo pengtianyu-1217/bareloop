@@ -1,0 +1,420 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { INDEX_NAME, overLimit } from './memory.js';
+
+const MAX_TEXT = 12_000; // 交给模型的最大字符数
+const MAX_CAPTURE = 200_000; // 单次命令最多保留的字符数
+const DEFAULT_TIMEOUT = 180_000;
+const MAX_TIMEOUT = 900_000;
+// PowerShell 5.1 的 Get-Content/Set-Content/Out-File 默认按 ANSI（GBK）读写文件，
+// 中文经它们中转一次就变成乱码并不可逆。这里把默认编码钉死成 UTF-8。
+const PS_PREFIX =
+  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
+  "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; " +
+  "$OutputEncoding = [System.Text.Encoding]::UTF8; " +
+  "$PSDefaultParameterValues['Get-Content:Encoding'] = 'utf8'; " +
+  "$PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'; " +
+  "$PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'; " +
+  "$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; " +
+  "$PSDefaultParameterValues['Export-Csv:Encoding'] = 'utf8'; " +
+  "$ErrorActionPreference = 'Continue'; ";
+
+const str = (description) => ({ type: 'string', description });
+
+export const toolDefinitions = [
+  {
+    type: 'function',
+    function: {
+      name: 'shell',
+      description: '在本机 PowerShell 5.1 里执行一条命令，返回退出码和输出。当前目录是工作区里当天的目录。命令自动执行，不需要用户确认。',
+      parameters: {
+        type: 'object',
+        properties: {
+          command: str('要执行的 PowerShell 命令。多行脚本写成文件再执行。'),
+          timeout_ms: { type: 'integer', description: '可选，超时毫秒数，默认 180000，上限 900000。' },
+        },
+        required: ['command'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: '读取任意文本文件的内容。相对路径依次在当天目录、工作区、启动目录里找。',
+      parameters: { type: 'object', properties: { path: str('文件路径。相对路径依次在当天目录、工作区、启动目录里找；绝对路径按原样使用。') }, required: ['path'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: '把内容写入任意文本文件（覆盖已有内容）。相对路径落在工作区里当天的目录；用户明确给了路径时用他给的路径。',
+      parameters: {
+        type: 'object',
+        properties: { path: str('文件路径。相对路径落在工作区里当天的目录；绝对路径按原样使用。'), content: str('完整内容') },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'notebook_list',
+      description: '列出记事本文件夹里的文件和目录（递归）。',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'notebook_read',
+      description: '读取记事本文件夹里的一个文件。',
+      parameters: { type: 'object', properties: { name: str('记事本文件夹里的文件名，例如 memory.md 或 2026-12-09/记录.md') }, required: ['name'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'notebook_write',
+      description: '在记事本文件夹里写入一个文件（覆盖已有内容）。',
+      parameters: {
+        type: 'object',
+        properties: { name: str('文件名，例如 memory.md 或 2026-12-09/记录.md'), content: str('完整内容') },
+        required: ['name', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'notebook_append',
+      description: '给记事本文件夹里的一个文件追加内容（文件不存在就创建）。记进度、写日志用它，不要整份重写。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: str('文件名，例如 2026-12-09-donut/log.md'),
+          content: str('要追加的内容'),
+        },
+        required: ['name', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_read',
+      description: '读取长期记忆里的一个文件：索引 MEMORY.md，或 topics/ 下的主题文件。',
+      parameters: {
+        type: 'object',
+        properties: { name: str('文件名，例如 topics/部署.md') },
+        required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_write',
+      description: '写入长期记忆里的一个文件（覆盖已有内容）。写 MEMORY.md 时不能超过 40 条、2 KB，超了要先自己合并。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: str('文件名，例如 MEMORY.md 或 topics/部署.md'),
+          content: str('完整内容'),
+        },
+        required: ['name', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'finish',
+      description:
+        '宣布目标完成。summary 里说清：做了什么、结果在哪里、哪些没做成。memory 填这次值得跨会话记住的事实，每条一句话；没有就传空数组。',
+      parameters: {
+        type: 'object',
+        properties: {
+          summary: str('完成摘要'),
+          memory: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '值得长期记住的事实，每条一句话；没有就传空数组。',
+          },
+        },
+        required: ['summary'],
+      },
+    },
+  },
+];
+
+function clip(text) {
+  if (text.length <= MAX_TEXT) return text;
+  return text.slice(0, 7000) + '\n…（中间省略 ' + (text.length - 11000) + ' 个字符）…\n' + text.slice(-4000);
+}
+
+function clampTimeout(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_TIMEOUT;
+  return Math.min(n, MAX_TIMEOUT);
+}
+
+function decode(chunks) {
+  const decoder = new TextDecoder('utf-8');
+  let out = '';
+  for (const c of chunks) out += decoder.decode(c, { stream: true });
+  return out + decoder.decode();
+}
+
+function killTree(pid) {
+  if (!pid) return;
+  try {
+    spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+  } catch {
+    /* 进程可能已退出 */
+  }
+}
+
+/** 运行子进程，收集输出，支持超时和中断。 */
+function runProcess(file, args, { cwd, timeoutMs, signal }) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const out = [];
+    const err = [];
+    let captured = 0;
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let timer = null;
+
+    const child = spawn(file, args, {
+      cwd,
+      windowsHide: true,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+    });
+
+    const onAbort = () => {
+      aborted = true;
+      killTree(child.pid);
+    };
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve({ ...result, ms: Date.now() - started, timedOut, aborted });
+    };
+
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (timeoutMs) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killTree(child.pid);
+      }, timeoutMs);
+    }
+
+    child.stdout.on('data', (d) => {
+      if (captured < MAX_CAPTURE) {
+        out.push(d);
+        captured += d.length;
+      }
+    });
+    child.stderr.on('data', (d) => {
+      if (captured < MAX_CAPTURE) {
+        err.push(d);
+        captured += d.length;
+      }
+    });
+    child.on('error', (e) => finish({ exitCode: null, stdout: '', stderr: '无法启动 ' + file + '：' + e.message }));
+    child.on('close', (code) => finish({ exitCode: code, stdout: decode(out), stderr: decode(err) }));
+  });
+}
+
+const exists = (p) => fs.access(p).then(() => true, () => false);
+
+/** 只允许访问记事本文件夹内部。 */
+function inside(dir, name) {
+  const base = path.resolve(dir);
+  const target = path.resolve(base, name);
+  return target.startsWith(base + path.sep) ? target : null;
+}
+
+export function createTools({ cwd, workspaceDir, notebookDir, memoryDir }) {
+  return async function execute(name, args, { signal, workDir } = {}) {
+    const base = workDir || workspaceDir; // 相对路径的基准：工作区里当天的目录
+    switch (name) {
+      case 'shell': {
+        const command = String(args.command ?? '').trim();
+        if (!command) return { ok: false, text: '命令为空，未执行。', brief: '空命令', meta: '未执行' };
+        const r = await runProcess(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_PREFIX + command],
+          { cwd: base, timeoutMs: clampTimeout(args.timeout_ms), signal }
+        );
+        const stdout = r.stdout.replace(/\s+$/, '');
+        const stderr = r.stderr.replace(/\s+$/, '');
+        const head = r.aborted ? '[已被用户中断]' : r.timedOut ? '[超时被终止]' : '';
+        const text = [
+          head,
+          '[退出码 ' + (r.exitCode ?? '未知') + '，耗时 ' + (r.ms / 1000).toFixed(2) + ' 秒]',
+          stdout ? '标准输出：\n' + clip(stdout) : '标准输出：（空）',
+          stderr ? '标准错误：\n' + clip(stderr) : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        return {
+          ok: !r.aborted && !r.timedOut && r.exitCode === 0,
+          text,
+          brief: command.split('\n')[0].slice(0, 80),
+          output: [stdout, stderr].filter(Boolean).join('\n'),
+          meta: 'exit ' + (r.exitCode ?? '?') + ' · ' + (r.ms / 1000).toFixed(2) + 's',
+        };
+      }
+
+      case 'read_file': {
+        const raw = String(args.path ?? '');
+        let file;
+        if (path.isAbsolute(raw)) {
+          file = path.resolve(raw);
+        } else {
+          file = path.resolve(base, raw);
+          if (!(await exists(file))) {
+            const inWorkspace = path.resolve(workspaceDir, raw);
+            const inLaunch = path.resolve(cwd, raw);
+            if (await exists(inWorkspace)) file = inWorkspace;
+            else if (await exists(inLaunch)) file = inLaunch;
+          }
+        }
+        const label = raw;
+        try {
+          const text = await fs.readFile(file, 'utf8');
+          return { ok: true, text: text ? clip(text) : '（文件为空）', brief: label, meta: text.length + ' 字符' };
+        } catch (err) {
+          return { ok: false, text: '读取失败：' + err.message, brief: label, meta: '失败' };
+        }
+      }
+
+      case 'write_file': {
+        const raw = String(args.path ?? '');
+        const file = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(base, raw);
+        const label = raw;
+        const content = String(args.content ?? '');
+        try {
+          await fs.mkdir(path.dirname(file), { recursive: true });
+          await fs.writeFile(file, content, 'utf8');
+          return { ok: true, text: '已写入 ' + file + '（' + content.length + ' 字符）。', brief: label, meta: content.length + ' 字符' };
+        } catch (err) {
+          return { ok: false, text: '写入失败：' + err.message, brief: label, meta: '失败' };
+        }
+      }
+
+      case 'notebook_list': {
+        await fs.mkdir(notebookDir, { recursive: true });
+        const lines = [];
+        const walk = async (dir, depth) => {
+          if (depth > 3 || lines.length >= 200) return;
+          const entries = await fs.readdir(dir, { withFileTypes: true });
+          for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+            if (lines.length >= 200) return;
+            const full = path.join(dir, e.name);
+            const rel = path.relative(notebookDir, full);
+            if (e.isDirectory()) {
+              lines.push(rel + '/');
+              await walk(full, depth + 1);
+              continue;
+            }
+            const st = await fs.stat(full);
+            lines.push(rel + '（' + st.size + ' 字节，' + st.mtime.toLocaleString('zh-CN') + '）');
+          }
+        };
+        await walk(notebookDir, 0);
+        return {
+          ok: true,
+          text: lines.length ? lines.join('\n') : '（记事本文件夹是空的）',
+          brief: path.basename(notebookDir) + '/',
+          meta: lines.length + ' 项',
+        };
+      }
+
+      case 'notebook_read': {
+        const name = String(args.name ?? '');
+        const file = inside(notebookDir, name);
+        if (!file) return { ok: false, text: '名字无效：只能读记事本文件夹里的文件。', brief: name, meta: '拒绝' };
+        try {
+          const text = await fs.readFile(file, 'utf8');
+          return { ok: true, text: text ? clip(text) : '（文件为空）', brief: name, meta: text.length + ' 字符' };
+        } catch {
+          return { ok: false, text: '记事本里没有这个文件：' + name, brief: name, meta: '不存在' };
+        }
+      }
+
+      case 'notebook_write': {
+        const name = String(args.name ?? '');
+        const file = inside(notebookDir, name);
+        if (!file) return { ok: false, text: '名字无效：只能写记事本文件夹里的文件。', brief: name, meta: '拒绝' };
+        const content = String(args.content ?? '');
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        await fs.writeFile(file, content, 'utf8');
+        return { ok: true, text: '已写入记事本 ' + name + '（' + content.length + ' 字符）。', brief: name, meta: content.length + ' 字符' };
+      }
+
+      case 'notebook_append': {
+        const name = String(args.name ?? '');
+        const file = inside(notebookDir, name);
+        if (!file) return { ok: false, text: '名字无效：只能写记事本文件夹里的文件。', brief: name, meta: '拒绝' };
+        const content = String(args.content ?? '');
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        let prefix = '';
+        try {
+          const current = await fs.readFile(file, 'utf8');
+          if (current && !current.endsWith('\n')) prefix = '\n';
+        } catch {
+          /* 文件还不存在 */
+        }
+        await fs.appendFile(file, prefix + content.replace(/\n+$/, '') + '\n', 'utf8');
+        return { ok: true, text: '已追加到记事本 ' + name + '（' + content.length + ' 字符）。', brief: name, meta: content.length + ' 字符' };
+      }
+
+      case 'memory_read': {
+        const name = String(args.name ?? '');
+        const file = inside(memoryDir, name);
+        if (!file) return { ok: false, text: '名字无效：只能读记忆文件夹里的文件。', brief: name, meta: '拒绝' };
+        try {
+          const text = await fs.readFile(file, 'utf8');
+          return { ok: true, text: text ? clip(text) : '（文件为空）', brief: name, meta: text.length + ' 字符' };
+        } catch {
+          return { ok: false, text: '记忆里没有这个文件：' + name, brief: name, meta: '不存在' };
+        }
+      }
+
+      case 'memory_write': {
+        const name = String(args.name ?? '');
+        const file = inside(memoryDir, name);
+        if (!file) return { ok: false, text: '名字无效：只能写记忆文件夹里的文件。', brief: name, meta: '拒绝' };
+        const content = String(args.content ?? '');
+        if (path.basename(file) === INDEX_NAME) {
+          const over = overLimit(content);
+          if (over) {
+            return {
+              ok: false,
+              text: '不能写入：' + over + '。先用 memory_read 读一遍，合并同类项、删掉过期条目，再写。',
+              brief: name,
+              meta: '超上限',
+            };
+          }
+        }
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        await fs.writeFile(file, content, 'utf8');
+        return { ok: true, text: '已写入记忆 ' + name + '（' + content.length + ' 字符）。', brief: name, meta: content.length + ' 字符' };
+      }
+
+      default:
+        return { ok: false, text: '未知工具：' + name, brief: name, meta: '未知' };
+    }
+  };
+}

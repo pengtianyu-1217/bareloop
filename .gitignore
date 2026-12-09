@@ -1,0 +1,12 @@
+# 依赖
+node_modules/
+
+# 运行时状态（会话指针、队列、会话日志）
+.mini/
+
+# 运行时产物（按天/会话生成，含截图、tool-output）
+workspace/
+
+# 运行期计划与长期记忆
+notebook/
+memory/

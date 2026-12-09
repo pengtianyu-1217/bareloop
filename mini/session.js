@@ -1,0 +1,276 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+/**
+ * 会话日志：追加式 jsonl，一个会话一个文件。
+ * 首行是 meta，其后每行一个事件；上下文只是它的一个视图，文件才是完整历史。
+ */
+
+const exists = (p) => fs.access(p).then(() => true, () => false);
+
+async function readText(file) {
+  try {
+    return await fs.readFile(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+async function readJson(file) {
+  try {
+    return JSON.parse(await fs.readFile(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function newSessionId() {
+  return new Date().toISOString().replace(/[:.]/g, '-');
+}
+
+function shortTitle(text) {
+  const first = String(text || '').trim().split('\n')[0];
+  return first.length > 30 ? first.slice(0, 30) + '…' : first;
+}
+
+function titleFrom(meta, events) {
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i].type === 'rename') return events[i].title;
+  }
+  if (meta?.title) return meta.title;
+  const first = events.find((e) => e.type === 'user');
+  return first ? shortTitle(first.content) : '';
+}
+
+async function readSession(file, id) {
+  const text = await fs.readFile(file, 'utf8');
+  let meta = null;
+  const events = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue; // 写到一半被打断的行直接跳过
+    }
+    if (!meta && obj.type === 'meta') {
+      meta = obj;
+      continue;
+    }
+    events.push(obj);
+  }
+  return { meta: meta || { type: 'meta', id, title: '', createdAt: '' }, events };
+}
+
+export class SessionStore {
+  constructor(miniDir) {
+    this.miniDir = miniDir;
+    this.dir = path.join(miniDir, 'sessions');
+    this.currentFile = path.join(miniDir, 'current');
+    this.id = null;
+    this.meta = null;
+    this.events = [];
+  }
+
+  get file() {
+    return path.join(this.dir, this.id + '.jsonl');
+  }
+
+  /** 打开上次的会话；没有就新建。首次运行会把旧的 session.json 归档转成新格式。 */
+  async init() {
+    await fs.mkdir(this.dir, { recursive: true });
+    const legacy = await migrateLegacy(this);
+    const id = (await readText(this.currentFile)).trim();
+    if (id && (await exists(path.join(this.dir, id + '.jsonl')))) {
+      await this.open(id);
+      return { restored: true, id, title: this.title(), count: this.events.length, legacy };
+    }
+    await this.create({});
+    return { restored: false, id: this.id, title: '', count: 0, legacy };
+  }
+
+  async create({ model, cwd }) {
+    this.id = newSessionId();
+    this.meta = {
+      type: 'meta',
+      id: this.id,
+      title: '',
+      model: model || '',
+      cwd: cwd || '',
+      createdAt: new Date().toISOString(),
+    };
+    this.events = [];
+    await fs.writeFile(this.file, JSON.stringify(this.meta) + '\n', 'utf8');
+    await fs.writeFile(this.currentFile, this.id, 'utf8');
+  }
+
+  async open(id) {
+    const { meta, events } = await readSession(path.join(this.dir, id + '.jsonl'), id);
+    this.id = id;
+    this.meta = meta;
+    this.events = events;
+    await fs.writeFile(this.currentFile, id, 'utf8');
+  }
+
+  async append(event) {
+    const full = { ...event, ts: new Date().toISOString() };
+    this.events.push(full);
+    await fs.appendFile(this.file, JSON.stringify(full) + '\n', 'utf8');
+  }
+
+  title() {
+    return titleFrom(this.meta, this.events);
+  }
+
+  async list() {
+    let files;
+    try {
+      files = await fs.readdir(this.dir);
+    } catch {
+      return [];
+    }
+    const out = [];
+    for (const f of files.filter((name) => name.endsWith('.jsonl')).sort().reverse()) {
+      const id = f.slice(0, -6);
+      try {
+        const { meta, events } = await readSession(path.join(this.dir, f), id);
+        const last = events[events.length - 1];
+        out.push({
+          id,
+          title: titleFrom(meta, events),
+          updatedAt: last?.ts || meta.createdAt || '',
+          count: events.length,
+        });
+      } catch {
+        out.push({ id, title: '', updatedAt: '', count: 0 });
+      }
+    }
+    return out;
+  }
+}
+
+/** 旧的整份重写格式（session.json 和 sessions/*.json）一次性转成 jsonl，原文件保留。 */
+async function migrateLegacy(store) {
+  if (await exists(store.currentFile)) return null;
+  const archives = (await fs.readdir(store.dir).catch(() => [])).filter((f) => f.endsWith('.json'));
+  let converted = 0;
+  for (const f of archives) {
+    const data = await readJson(path.join(store.dir, f));
+    if (!data) continue;
+    await writeConverted(path.join(store.dir, f.slice(0, -5) + '.jsonl'), f.slice(0, -5), data);
+    converted++;
+  }
+  let currentId = '';
+  const legacyCurrent = path.join(store.miniDir, 'session.json');
+  if (await exists(legacyCurrent)) {
+    const data = await readJson(legacyCurrent);
+    if (data) {
+      currentId = newSessionId();
+      await writeConverted(path.join(store.dir, currentId + '.jsonl'), currentId, data);
+      await fs.rename(legacyCurrent, legacyCurrent + '.migrated');
+      converted++;
+    }
+  }
+  if (currentId) await fs.writeFile(store.currentFile, currentId, 'utf8');
+  return converted ? { converted } : null;
+}
+
+async function writeConverted(file, id, data) {
+  const ts = data.updatedAt || new Date().toISOString();
+  const lines = [
+    JSON.stringify({
+      type: 'meta',
+      id,
+      title: '',
+      model: data.model || '',
+      cwd: '',
+      createdAt: ts,
+      migrated: true,
+    }),
+  ];
+  for (const m of Array.isArray(data.messages) ? data.messages : []) {
+    if (m.role === 'user') {
+      lines.push(JSON.stringify({ type: 'user', content: m.content ?? '', ts }));
+    } else if (m.role === 'assistant') {
+      const message = { role: 'assistant', content: m.content ?? '' };
+      if (m.tool_calls?.length) message.tool_calls = m.tool_calls;
+      lines.push(JSON.stringify({ type: 'assistant', message, ts }));
+    } else if (m.role === 'tool') {
+      lines.push(JSON.stringify({ type: 'tool', tool_call_id: m.tool_call_id, content: m.content ?? '', ts }));
+    }
+  }
+  await fs.writeFile(file, lines.join('\n') + '\n', 'utf8');
+}
+
+/** 读一个会话文件的事件（不动 current，供 /peek 预览别的会话）。 */
+export async function readSessionFile(miniDir, id) {
+  return readSession(path.join(miniDir, 'sessions', id + '.jsonl'), id);
+}
+
+/**
+ * 把事件还原成接口能接受的消息：只取最后一个摘要之后的内容，并保留最近 keepRounds 轮。
+ * dropped 是这一轮被折叠掉的事件，压缩时拿它去生成新摘要。
+ */
+export function buildMessages(events, { keepRounds = 8 } = {}) {
+  let start = 0;
+  let summary = '';
+  events.forEach((ev, i) => {
+    if (ev.type === 'summary') {
+      summary = ev.content || '';
+      start = i + 1;
+    }
+  });
+  const rounds = [];
+  for (const ev of events.slice(start)) {
+    if (ev.type === 'user' || !rounds.length) rounds.push([]);
+    rounds[rounds.length - 1].push(ev);
+  }
+  const keptFrom = Math.max(0, rounds.length - keepRounds);
+  const messages = [];
+  for (const round of rounds.slice(keptFrom)) {
+    for (const ev of round) {
+      const m = toMessage(ev);
+      if (m) messages.push(m);
+    }
+  }
+  return { summary, messages, dropped: rounds.slice(0, keptFrom).flat() };
+}
+
+function toMessage(ev) {
+  if (ev.type === 'user') return { role: 'user', content: ev.content };
+  if (ev.type === 'assistant') return ev.message;
+  if (ev.type === 'tool') return { role: 'tool', tool_call_id: ev.tool_call_id, content: ev.content };
+  return null; // summary / rename / goal_done 不进上下文
+}
+
+/** 会话可能在中途被打断：给没有结果的工具调用补上占位结果，保证历史能被接口接受。 */
+export function repair(messages) {
+  const out = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    out.push(m);
+    if (m.role !== 'assistant' || !m.tool_calls?.length) continue;
+    const pending = new Set(m.tool_calls.map((c) => c.id));
+    let j = i + 1;
+    for (; j < messages.length && messages[j].role === 'tool'; j++) {
+      out.push(messages[j]);
+      pending.delete(messages[j].tool_call_id);
+    }
+    for (const id of pending) {
+      out.push({ role: 'tool', tool_call_id: id, content: '（会话中断，此调用未完成）' });
+    }
+    i = j - 1;
+  }
+  return out;
+}
+
+/** 粗略估算 token：中日韩字符算 1 个，其余按 4 个字符 1 个算。 */
+export function estimateTokens(messages) {
+  let n = 0;
+  for (const m of messages) {
+    const text = String(m.content || '') + (m.tool_calls ? JSON.stringify(m.tool_calls) : '');
+    for (const ch of text) n += /[\u3400-\u9fff\uff00-\uffef]/.test(ch) ? 1 : 0.25;
+  }
+  return Math.ceil(n);
+}

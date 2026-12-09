@@ -6,17 +6,23 @@ import { streamChat } from './llm.js';
 import { toolDefinitions, createTools } from './tools.js';
 import { SessionStore, buildMessages, repair, estimateTokens } from './session.js';
 import { readIndex, appendEntries } from './memory.js';
-import { saveModel } from './config.js';
+import { saveModel, modelInfo, readPricing } from './config.js';
 
 const MAX_STEPS = Number(process.env.MINI_MAX_STEPS) || 50;
-const KEEP_ROUNDS = Number(process.env.MINI_KEEP_ROUNDS) || 8; // 上下文里保留最近几轮原文
-const COMPACT_TOKENS = Number(process.env.MINI_COMPACT_TOKENS) || 24000; // 超过就压缩
+export const KEEP_ROUNDS = Number(process.env.MINI_KEEP_ROUNDS) || 8; // 上下文里保留最近几轮原文
+export const COMPACT_TOKENS = Number(process.env.MINI_COMPACT_TOKENS) || 24000; // 超过就压缩
 const TOOL_OUTPUT_LIMIT = 12000; // 工具输出超过这么多字符就落盘，上下文只留路径和开头（与 read_file / read_doc 单次上限对齐）
 // 只读工具之间没有依赖，同一个回合里可以并行执行
 const READONLY_TOOLS = new Set(['read_file', 'read_doc', 'read_image', 'web_search', 'source_read', 'fetch_url', 'notebook_list', 'notebook_read', 'memory_read']);
 // 每个工具进上下文的字数硬顶。搜索结果天生就该短，不能指望 12000 的总阈值兜底
 const TOOL_BUDGET = { web_search: 1200, source_read: 5000, fetch_url: 6500 };
 const ELIDE_KEEP = 2; // 轮内回收时最近几条工具输出留原文
+
+/** 一次请求的花费；单价按 元/百万 token。 */
+function costOf(u, price) {
+  const miss = Number.isFinite(u.miss) ? u.miss : Math.max(0, (u.prompt || 0) - (u.cached || 0));
+  return (miss * price.in + (u.cached || 0) * price.cached + (u.completion || 0) * price.out) / 1000000;
+}
 
 const SUMMARIZER =
   '你在压缩一段终端 agent 的对话记录。输出一段不超过 400 字的摘要，保留：用户的目标和约束、已经做了什么、关键决定和原因、产物的文件路径、还没做完的事。丢掉命令输出的细节、重复的尝试和客套话。只输出摘要正文，不要标题和解释。';
@@ -236,7 +242,7 @@ export class Agent extends EventEmitter {
       .filter(Boolean)
       .join('\n\n');
     try {
-      const reply = await streamChat({
+      const out = await streamChat({
         config: this.config,
         messages: [
           { role: 'system', content: SUMMARIZER },
@@ -244,7 +250,11 @@ export class Agent extends EventEmitter {
         ],
         signal,
       });
-      const text = String(reply.content || '').trim();
+      if (out.usage) {
+        // 摘要这次调用也花钱，单独记一笔；它不是 assistant 消息，不进上下文
+        await this.session.append({ type: 'usage', model: this.config.model, usage: out.usage, timing: out.timing, source: 'compact' });
+      }
+      const text = String(out.message.content || '').trim();
       if (!text) return { compacted: false, reason: '模型没有返回摘要' };
       await this.session.append({ type: 'summary', content: text });
       return { compacted: true, chars: text.length };
@@ -348,6 +358,93 @@ export class Agent extends EventEmitter {
     return result;
   }
 
+
+  /** 上下文与用量摘要：窗口占用、本轮/会话 token、缓存命中、速度、花费。 */
+  usage() {
+    const info = modelInfo(this.config.model, this.session.miniDir);
+    const pricing = readPricing(this.session.miniDir);
+    const limit = Number(info.context) || 0;
+    const events = this.session.events;
+
+    // 本轮 = 最后一条用户消息之后的事件
+    let runStart = -1;
+    events.forEach((ev, i) => {
+      if (ev.type === 'user') runStart = i;
+    });
+
+    const make = () => ({ prompt: 0, completion: 0, cached: 0, miss: 0, cost: 0, steps: 0, priced: true, cacheKnown: true });
+    const totals = make();
+    const run = make();
+    let last = null;
+
+    events.forEach((ev, i) => {
+      if (!ev.usage) return; // 摘要调用也记账，但不参与上下文和速度
+      const u = ev.usage;
+      const price = pricing[ev.model || this.config.model] || null;
+      const cost = price ? costOf(u, price) : null;
+      for (const box of i > runStart ? [totals, run] : [totals]) {
+        box.prompt += u.prompt || 0;
+        box.completion += u.completion || 0;
+        box.cached += u.cached || 0;
+        box.miss += Number.isFinite(u.miss) ? u.miss : Math.max(0, (u.prompt || 0) - (u.cached || 0));
+        if (ev.type === 'assistant') box.steps += 1;
+        if (u.cacheKnown === false) box.cacheKnown = false;
+        if (cost == null) box.priced = false;
+        else box.cost += cost;
+      }
+      if (ev.type === 'assistant') last = { usage: u, timing: ev.timing || null, model: ev.model || this.config.model };
+    });
+
+    let contextTokens = 0;
+    let estimated = false;
+    if (last) contextTokens = (last.usage.prompt || 0) + (last.usage.completion || 0);
+    if (!contextTokens) {
+      // 接口没给 usage（或还没调用过模型）：按当前要发出去的上下文估一个
+      const view = buildMessages(events, { keepRounds: KEEP_ROUNDS });
+      contextTokens = estimateTokens([
+        { role: 'system', content: this.systemPrompt(view.summary) },
+        ...view.messages,
+      ]);
+      estimated = true;
+    }
+
+    let speed = null;
+    if (last) {
+      const t = last.timing || {};
+      const out = last.usage.completion || 0;
+      const totalMs = Number(t.totalMs) || 0;
+      const ttftMs = Number(t.ttftMs) || 0;
+      const decodeMs = Number(t.decodeMs) || 0;
+      // 网关偶尔把整段缓冲到最后才吐，解码时间几乎为 0；那就算端到端速度
+      const span = decodeMs >= 300 ? decodeMs : totalMs;
+      speed = {
+        tps: out && span ? Math.round((out / (span / 1000)) * 10) / 10 : 0,
+        ttftMs,
+        totalMs,
+        decodeMs,
+        completion: out,
+      };
+    }
+
+    const strip = (box) => ({
+      prompt: box.prompt,
+      completion: box.completion,
+      cached: box.cached,
+      miss: box.miss,
+      cost: box.priced ? Math.round(box.cost * 1e6) / 1e6 : null,
+      steps: box.steps,
+      cacheKnown: box.cacheKnown,
+    });
+    return {
+      model: this.config.model,
+      context: { tokens: contextTokens, limit, compactAt: COMPACT_TOKENS, keepRounds: KEEP_ROUNDS, estimated },
+      last: speed,
+      run: strip(run),
+      session: strip(totals),
+      price: pricing[this.config.model] || null,
+    };
+  }
+
   // ── 主循环 ──────────────────────────────────────────────────
 
   async run(text, { signal } = {}) {
@@ -360,7 +457,7 @@ export class Agent extends EventEmitter {
       for (let step = 0; step < this.maxSteps; step++) {
         const messages = await this.context({ signal });
         this.emit('thinking');
-        const full = await streamChat({
+        const step = await streamChat({
           config: this.config,
           messages,
           tools: toolDefinitions,
@@ -369,13 +466,22 @@ export class Agent extends EventEmitter {
           onRetry: (info) =>
             this.emit('notice', '接口没通（' + info.reason + '），' + (info.delay / 1000).toFixed(1) + ' 秒后重试第 ' + info.attempt + ' 次'),
         });
+        const full = step.message;
         // 思考内容单独存一份：只给界面看，不进上下文，免得又被传回接口
         const reasoning = String(full.reasoning || '');
         const message = { role: 'assistant', content: full.content ?? '' };
         if (full.tool_calls?.length) message.tool_calls = full.tool_calls;
-        await this.session.append({ type: 'assistant', message, ...(reasoning ? { reasoning } : {}) });
+        await this.session.append({
+          type: 'assistant',
+          message,
+          model: this.config.model,
+          usage: step.usage || undefined,
+          timing: step.timing,
+          ...(reasoning ? { reasoning } : {}),
+        });
         const calls = message.tool_calls || [];
         this.emit('reply', { message, hasTools: calls.length > 0 });
+        this.emit('usage', this.usage());
 
         if (calls.length === 0) {
           this.emit('end', { done: false });

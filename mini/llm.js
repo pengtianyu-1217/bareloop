@@ -5,6 +5,25 @@
 const RETRY_DELAYS = [800, 2000, 4000]; // 第 1/2/3 次重试前等多久（毫秒）
 const RETRY_STATUS = new Set([408, 409, 425, 426, 429, 500, 502, 503, 504]);
 
+/** 兼容各家 usage：OpenAI 的 cached_tokens、DeepSeek 的 cache hit/miss 都收下来。 */
+function normalizeUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const prompt = Number(raw.prompt_tokens ?? raw.input_tokens ?? 0) || 0;
+  const completion = Number(raw.completion_tokens ?? raw.output_tokens ?? 0) || 0;
+  const total = Number(raw.total_tokens ?? 0) || prompt + completion;
+  const cachedRaw =
+    raw.prompt_cache_hit_tokens ??
+    raw.prompt_tokens_details?.cached_tokens ??
+    raw.input_tokens_details?.cached_tokens ??
+    raw.cached_tokens ??
+    raw.cache_read_input_tokens;
+  const cached = Number(cachedRaw) || 0;
+  const missRaw = raw.prompt_cache_miss_tokens;
+  const miss = missRaw != null ? Number(missRaw) || 0 : Math.max(0, prompt - cached);
+  if (!prompt && !completion && !total) return null;
+  return { prompt, completion, total, cached, miss, cacheKnown: cachedRaw != null };
+}
+
 function abortError() {
   const err = new Error('已中断');
   err.name = 'AbortError';
@@ -61,17 +80,33 @@ async function request({ config, body, signal, onRetry }) {
 }
 
 export async function streamChat({ config, messages, tools, signal, onDelta, onRetry }) {
-  const body = { model: config.model, messages, stream: true };
+  // include_usage：流式最后一块通常没有 choices，只有 usage
+  const body = { model: config.model, messages, stream: true, stream_options: { include_usage: true } };
   if (tools?.length) {
     body.tools = tools;
     body.tool_choice = 'auto';
   }
 
-  const res = await request({ config, body, signal, onRetry });
+  const startedAt = Date.now();
+  let res;
+  try {
+    res = await request({ config, body, signal, onRetry });
+  } catch (err) {
+    // 有的兼容网关不认 stream_options 直接 400；去掉再试一次，别让整轮跑不起来
+    if (!/stream_options/i.test(String(err?.message || ''))) throw err;
+    delete body.stream_options;
+    res = await request({ config, body, signal, onRetry });
+  }
+
   const ctype = res.headers.get('content-type') || '';
   let message;
+  let usage = null;
+  let firstAt = 0;
   if (ctype.includes('text/event-stream')) {
-    message = await readEventStream(res.body, onDelta);
+    const stream = await readEventStream(res.body, onDelta);
+    message = stream.message;
+    usage = stream.usage;
+    firstAt = stream.firstAt;
   } else {
     const json = await res.json();
     const m = json.choices?.[0]?.message;
@@ -79,11 +114,22 @@ export async function streamChat({ config, messages, tools, signal, onDelta, onR
     if (m.reasoning_content) onDelta?.({ type: 'reasoning', delta: m.reasoning_content });
     if (m.content) onDelta?.({ type: 'text', delta: m.content });
     message = { role: 'assistant', content: m.content ?? '', tool_calls: m.tool_calls, reasoning: m.reasoning_content || '' };
+    usage = json.usage || null;
+    firstAt = Date.now(); // 一次性返回，首字就是整包到手
   }
 
   if (!message.tool_calls?.length) delete message.tool_calls;
   if (message.content == null) message.content = '';
-  return message;
+  const endedAt = Date.now();
+  return {
+    message,
+    usage: normalizeUsage(usage),
+    timing: {
+      totalMs: endedAt - startedAt,
+      ttftMs: firstAt ? firstAt - startedAt : null,
+      decodeMs: firstAt ? endedAt - firstAt : 0,
+    },
+  };
 }
 
 async function readEventStream(body, onDelta) {
@@ -92,7 +138,12 @@ async function readEventStream(body, onDelta) {
   let buf = '';
   let content = '';
   let reasoning = '';
+  let usage = null;
+  let firstAt = 0;
   const calls = new Map();
+  const mark = () => {
+    if (!firstAt) firstAt = Date.now();
+  };
 
   for (;;) {
     const { done, value } = await reader.read();
@@ -112,17 +163,21 @@ async function readEventStream(body, onDelta) {
         continue;
       }
       if (ev.error) throw new Error('模型返回错误：' + (ev.error.message || JSON.stringify(ev.error)));
+      if (ev.usage) usage = ev.usage;
       const d = ev.choices?.[0]?.delta;
       if (!d) continue;
 
       if (d.reasoning_content) {
+        mark();
         reasoning += d.reasoning_content;
         onDelta?.({ type: 'reasoning', delta: d.reasoning_content });
       }
       if (d.content) {
+        mark();
         content += d.content;
         onDelta?.({ type: 'text', delta: d.content });
       }
+      if (d.tool_calls?.length) mark();
       for (const tc of d.tool_calls || []) {
         const idx = tc.index ?? 0;
         let call = calls.get(idx);
@@ -141,9 +196,13 @@ async function readEventStream(body, onDelta) {
     .sort((a, b) => a[0] - b[0])
     .map(([idx, c]) => ({ ...c, id: c.id || 'call_' + idx }));
   return {
-    role: 'assistant',
-    content,
-    tool_calls: toolCalls.length ? toolCalls : undefined,
-    reasoning: reasoning || undefined,
+    message: {
+      role: 'assistant',
+      content,
+      tool_calls: toolCalls.length ? toolCalls : undefined,
+      reasoning: reasoning || undefined,
+    },
+    usage,
+    firstAt,
   };
 }

@@ -9,7 +9,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { Agent } from './agent.js';
-import { loadConfig, listModels, readSavedModel, readProviderOverride, saveProviderOverride, saveModel } from './config.js';
+import { loadConfig, listModels, readSavedModel, readProviderOverride, saveProviderOverride, saveModel, readPricing, savePricing } from './config.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.MINI_PORT) || 8787;
@@ -95,6 +95,7 @@ agent.on('tool_result', ({ name, result }) =>
   })
 );
 agent.on('notice', (message) => emit({ type: 'notice', message: String(message) }));
+agent.on('usage', (usage) => emit({ type: 'usage', run: runId(), usage }));
 agent.on('end', ({ done, summary, limited, memory }) =>
   emit({
     type: 'end',
@@ -125,6 +126,7 @@ async function state() {
     dir: agent.workDir,
     running: Boolean(current),
     queued: queue.length,
+    usage: agent.usage(),
   };
 }
 
@@ -330,6 +332,23 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/sessions') return json(res, { list: await agent.listSessions(), current: agent.session.id });
     if (p === '/api/models') return json(res, { current: agent.config.model, list: listModels(agent.config.model, MINI_DIR) });
     if (req.method === 'GET' && p === '/api/provider') return json(res, { ok: true, info: providerInfo() });
+    if (req.method === 'GET' && p === '/api/pricing') {
+      return json(res, { model: config.model, price: readPricing(MINI_DIR)[config.model] || null });
+    }
+
+    if (req.method === 'POST' && p === '/api/pricing') {
+      const body = await readJson(req);
+      const model = String(body.model || config.model);
+      const price = body.price == null
+        ? null
+        : { in: body.price.in, cached: body.price.cached, out: body.price.out };
+      const saved = savePricing(MINI_DIR, model, price);
+      if (!saved.ok) return json(res, { ok: false, error: saved.reason }, 400);
+      const usage = agent.usage();
+      // 单价一改，界面上的花费马上按新价重算
+      emit({ type: 'usage', usage });
+      return json(res, { ok: true, model, price: saved.price, usage });
+    }
 
     if (req.method === 'POST' && p === '/api/upload') {
       const raw = safeName(url.searchParams.get('name'));

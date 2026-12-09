@@ -209,6 +209,19 @@
   .hint { display: flex; justify-content: space-between; gap: 12px; margin-top: 7px; padding: 0 4px; font-family: var(--font-mono); font-size: 10.5px; color: var(--soft); }
   .hint .busy { color: var(--accent); }
 
+  /* 上下文与用量读数：压在输入框上方，一行放不下就换行 */
+  .stats {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px;
+    padding: 0 2px 7px; font-family: var(--font-mono); font-size: 11px; line-height: 1.5; color: var(--muted);
+  }
+  .stats .st { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .stats .k { font-size: 10.5px; color: var(--soft); letter-spacing: .02em; }
+  .stats b { font-weight: 500; color: var(--ink); }
+  .stats .dim { color: var(--soft); }
+  .stats .bar { width: 56px; height: 3px; border-radius: 2px; background: var(--wash-4); overflow: hidden; }
+  .stats .bar i { display: block; height: 100%; border-radius: 2px; background: var(--accent); transition: width .3s ease; }
+  .stats .bar.warn i { background: var(--bad); }
+
   .panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(360px, 88vw); background: var(--card); border-left: 1px solid var(--rule); z-index: 30; display: flex; flex-direction: column; box-shadow: var(--shadow-panel); }
   .panel-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 15px 16px 11px; border-bottom: 1px solid var(--rule-soft); }
   .panel-tools { display: flex; gap: 6px; }
@@ -252,6 +265,10 @@
   }
   .cfg-row input:focus { border-color: var(--accent-line); }
   .cfg-save { align-self: flex-start; }
+  .cfg-sep { border-top: 1px solid var(--rule-soft); margin: 3px 0; }
+  .cfg-note { font-family: var(--font-mono); font-size: 10.5px; color: var(--soft); line-height: 1.5; }
+  .cfg-prices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .cfg-prices .cfg-row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .menu-foot { flex: none; padding: 4px; border-top: 1px solid var(--rule-soft); }
   .scrim { position: fixed; inset: 0; background: var(--scrim); z-index: 25; }
   @media (hover: none) { .session .s-actions { opacity: 1; } }
@@ -308,6 +325,8 @@
     .log { padding: 16px 0 20px; gap: 14px; }
     .msg.user { max-width: 92%; }
     .actions .ghost { padding: 5px 9px; font-size: 12px; }
+    .stats { font-size: 10.5px; gap: 1px 10px; padding-bottom: 6px; }
+    .stats .bar { width: 42px; }
   }
 </style>
 </head>
@@ -338,6 +357,7 @@
 
 <div class="composer">
   <div class="wrap">
+    <div class="stats" id="stats" hidden></div>
     <form id="form">
       <div class="box">
         <textarea id="input" rows="1" autocomplete="off" spellcheck="false"></textarea>
@@ -382,6 +402,14 @@
     <label class="cfg-row"><span>密钥</span><input id="cfg-key" type="password" spellcheck="false" autocapitalize="off"></label>
     <label class="cfg-row"><span>模型</span><input id="cfg-model" type="text" spellcheck="false" autocapitalize="off"></label>
     <button id="cfg-save" class="ghost cfg-save" type="button">保存</button>
+    <div class="cfg-sep"></div>
+    <div class="cfg-note">单价 · 元/百万 token，用来折算上下文花费（选填）</div>
+    <div class="cfg-prices">
+      <label class="cfg-row"><span>输入</span><input id="cfg-in" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
+      <label class="cfg-row"><span>缓存命中</span><input id="cfg-cached" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
+      <label class="cfg-row"><span>输出</span><input id="cfg-out" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
+    </div>
+    <button id="cfg-price-save" class="ghost cfg-save" type="button">保存单价</button>
   </div>
 </aside>
 
@@ -428,6 +456,7 @@
   var whereEl = $('where');
   var panel = $('panel'), scrim = $('scrim'), sessionList = $('session-list');
   var sessionSearch = $('session-search'), sessionCount = $('session-count');
+  var statsEl = $('stats');
 
   var cur = null;
   var curThink = null;
@@ -638,6 +667,81 @@
     statusEl.className = busy ? 'busy' : '';
   }
 
+  // ── 上下文与用量 ──────────────────────────────────────────
+  function kfmt(n) {
+    n = Number(n) || 0;
+    if (n <= 0) return '0';
+    if (n < 1000) return String(Math.round(n));
+    if (n < 1000000) {
+      var v = n / 1000;
+      return (v >= 100 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, '')) + 'K';
+    }
+    var m = n / 1000000;
+    return (m >= 10 ? m.toFixed(0) : m.toFixed(1).replace(/\.0$/, '')) + 'M';
+  }
+  function money(v) {
+    if (v == null) return '—';
+    if (v <= 0) return '¥0';
+    if (v < 0.001) return '¥' + v.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+    if (v < 0.01) return '¥' + v.toFixed(4);
+    if (v < 1) return '¥' + v.toFixed(3);
+    return '¥' + v.toFixed(2);
+  }
+  function attr(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+  }
+
+  function renderUsage(u) {
+    if (!u || !u.context) return;
+    var c = u.context, run = u.run || {}, all = u.session || {};
+    var tokens = c.tokens || 0;
+    var line = c.compactAt || 0;
+    var fill = line ? Math.min(100, (tokens / line) * 100) : 0;
+    var over = Boolean(line) && tokens >= line;
+    var hasRun = (run.steps || 0) > 0;
+
+    var ctxTitle = '当前上下文 ' + tokens + ' tokens' + (c.estimated ? '（按字数估算：接口没返回 usage）' : '');
+    if (line) ctxTitle += '；压缩线 ' + line + '，超过会先折叠成摘要，保留最近 ' + (c.keepRounds || 8) + ' 轮';
+    if (c.limit) ctxTitle += '；模型窗口 ' + c.limit + '，已用 ' + ((tokens / c.limit) * 100).toFixed(1) + '%';
+
+    var html = '';
+    html += '<span class="st" title="' + attr(ctxTitle) + '">' +
+      '<span class="k">上下文</span><b>' + (c.estimated ? '≈' : '') + kfmt(tokens) + '</b>' +
+      (line ? '<span class="dim">/' + kfmt(line) + '</span><span class="bar' + (over ? ' warn' : '') + '"><i style="width:' + fill.toFixed(1) + '%"></i></span>' : '') +
+      '</span>';
+
+    if (c.limit) {
+      html += '<span class="st" title="' + attr('模型窗口 ' + c.limit + ' tokens，当前占用 ' + ((tokens / c.limit) * 100).toFixed(2) + '%') + '">' +
+        '<span class="k">窗口</span><b>' + kfmt(c.limit) + '</b><span class="dim">' + ((tokens / c.limit) * 100).toFixed(1) + '%</span></span>';
+    }
+
+    html += '<span class="st" title="' + attr('本轮（' + (run.steps || 0) + ' 步）：输入 ' + (run.prompt || 0) + ' / 输出 ' + (run.completion || 0) + ' tokens；本会话累计：输入 ' + (all.prompt || 0) + ' / 输出 ' + (all.completion || 0)) + '">' +
+      '<span class="k">本轮</span><b>↑' + (hasRun ? kfmt(run.prompt) : '—') + '</b><b>↓' + (hasRun ? kfmt(run.completion) : '—') + '</b></span>';
+
+    if (u.last && u.last.tps) {
+      html += '<span class="st" title="' + attr('上一步输出 ' + u.last.completion + ' tokens，总耗时 ' + (u.last.totalMs / 1000).toFixed(1) + ' 秒，首字 ' + (u.last.ttftMs / 1000).toFixed(1) + ' 秒') + '">' +
+        '<b>' + u.last.tps + '</b><span class="k">t/s</span></span>';
+    } else {
+      html += '<span class="st" title="还没有速度数据"><span class="k">速度</span><b>—</b></span>';
+    }
+
+    var cachePct = hasRun && run.prompt ? Math.round((run.cached / run.prompt) * 100) : null;
+    var cacheShown = hasRun && run.cacheKnown !== false && cachePct != null;
+    var cacheCost = cacheShown && u.price ? (run.cached * u.price.cached) / 1000000 : null;
+    html += '<span class="st" title="' + attr('本轮缓存命中 ' + (run.cached || 0) + ' tokens，未命中 ' + (run.miss || 0) + '；本会话命中 ' + (all.cached || 0) + ' / 输入 ' + (all.prompt || 0) + (cacheCost != null ? '\n命中部分 ≈ ' + money(cacheCost) : '') + (run.cacheKnown === false ? '\n接口没返回缓存字段' : '')) + '">' +
+      '<span class="k">缓存</span><b>' + (cacheShown ? cachePct + '%' : '—') + '</b>' +
+      (cacheCost != null ? '<span class="dim">≈' + money(cacheCost) + '</span>' : '') + '</span>';
+
+    var costTitle = u.price
+      ? '本轮 ' + money(hasRun ? run.cost : null) + '，本会话 ' + money(all.cost) + '\n单价（元/百万 token）：输入 ' + u.price.in + ' · 缓存命中 ' + u.price.cached + ' · 输出 ' + u.price.out
+      : '还没填单价，折算不了花费。打开「模型服务」填 元/百万 token 的单价后显示';
+    html += '<span class="st" title="' + attr(costTitle) + '"><span class="k">花费</span><b>' + money(hasRun ? run.cost : null) + '</b></span>';
+
+    statsEl.innerHTML = html;
+    statsEl.hidden = false;
+  }
+
+
   function setRunning(on) {
     sendBtn.hidden = on;
     stopBtn.hidden = !on;
@@ -659,6 +763,7 @@
       modelBtn.title = '当前模型 ' + s.model + ' · 点击切换';
     }
     whereEl.textContent = s.day || '';
+    if (s.usage) renderUsage(s.usage);
     setRunning(Boolean(s.running));
     if (!s.running) setStatus(s.queued ? '排队 ' + s.queued + ' 条' : '就绪', false);
     if (!panel.hidden && !renamingId) renderSessions();
@@ -703,6 +808,9 @@
     switch (m.type) {
       case 'state':
         applyState(m.state);
+        break;
+      case 'usage':
+        renderUsage(m.usage);
         break;
       case 'run-start':
         closeThink();
@@ -1218,6 +1326,17 @@
 
   // ── 模型服务设置 ──────────────────────────────────────────
   var cfgPanel = $('cfg'), cfgBase = $('cfg-base'), cfgKey = $('cfg-key'), cfgModel = $('cfg-model');
+  var cfgIn = $('cfg-in'), cfgCached = $('cfg-cached'), cfgOut = $('cfg-out');
+
+  function loadPricing() {
+    api('/api/pricing').then(function (r) {
+      if (!r.ok) return;
+      var p = r.data.price;
+      cfgIn.value = p ? p.in : '';
+      cfgCached.value = p ? p.cached : '';
+      cfgOut.value = p ? p.out : '';
+    });
+  }
 
   function openCfg() {
     closeMenu();
@@ -1234,6 +1353,7 @@
       cfgKey.value = '';
       cfgKey.placeholder = i.key || '';
     });
+    loadPricing();
   }
 
   function closeCfg() {
@@ -1254,6 +1374,16 @@
       closeCfg();
       addNotice('已保存');
       loadModels();
+    });
+  });
+
+  $('cfg-price-save').addEventListener('click', function () {
+    var empty = cfgIn.value.trim() === '' && cfgCached.value.trim() === '' && cfgOut.value.trim() === '';
+    var price = empty ? null : { in: cfgIn.value.trim(), cached: cfgCached.value.trim(), out: cfgOut.value.trim() };
+    api('/api/pricing', { model: currentModel, price: price }).then(function (r) {
+      if (!r.ok) { addNotice('单价保存失败：' + (r.data.error || '未知原因'), true); return; }
+      if (r.data.usage) renderUsage(r.data.usage);
+      addNotice(empty ? '已清除单价' : '单价已保存');
     });
   });
 

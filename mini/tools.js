@@ -7,6 +7,7 @@ import { describeImage } from './vision.js';
 import { INDEX_NAME, overLimit } from './memory.js';
 
 const MAX_TEXT = 12_000; // 交给模型的最大字符数
+const DOC_PAGE = 11_000; // read_doc 一段的默认长度：给结尾的分段提示留余量，别撞上 agent 的 12000 落盘线
 const MAX_CAPTURE = 200_000; // 单次命令最多保留的字符数
 const DEFAULT_TIMEOUT = 180_000;
 const MAX_TIMEOUT = 900_000;
@@ -46,7 +47,15 @@ export const toolDefinitions = [
     function: {
       name: 'read_file',
       description: '读取任意文本文件的内容。相对路径依次在当天目录、工作区、启动目录里找。',
-      parameters: { type: 'object', properties: { path: str('文件路径。相对路径依次在当天目录、工作区、启动目录里找；绝对路径按原样使用。') }, required: ['path'] },
+      parameters: {
+        type: 'object',
+        properties: {
+          path: str('文件路径。相对路径依次在当天目录、工作区、启动目录里找；绝对路径按原样使用。'),
+          offset: { type: 'integer', description: '可选，从第几个字符开始读（0 起）。读长文件时用上一次结尾提示的数值。' },
+          length: { type: 'integer', description: '可选，这一段的字符数，默认 12000，最少 500。' },
+        },
+        required: ['path'],
+      },
     },
   },
   {
@@ -55,7 +64,15 @@ export const toolDefinitions = [
       name: 'read_doc',
       description:
         '把 Word（.docx/.doc）、Excel（.xlsx）、PowerPoint（.pptx）、PDF、html、zip 读成文本：Word 出 Markdown（标题、表格），Excel 按 sheet 出行号+Tab，PPT 按页出文字，zip 出目录。用户上传的文件用它读。PDF 只认文字层是普通编码的，中文 PDF 多是 CID 编码，会直接报错并建议另存成 docx。相对路径依次在当天目录、工作区、启动目录里找。',
-      parameters: { type: 'object', properties: { path: str('文件路径。相对路径依次在当天目录、工作区、启动目录里找；绝对路径按原样使用。') }, required: ['path'] },
+      parameters: {
+        type: 'object',
+        properties: {
+          path: str('文件路径。相对路径依次在当天目录、工作区、启动目录里找；绝对路径按原样使用。'),
+          offset: { type: 'integer', description: '可选，从第几个字符开始读（0 起），长文档分段读时用。' },
+          length: { type: 'integer', description: '可选，这一段的字符数，默认 12000，最少 500。' },
+        },
+        required: ['path'],
+      },
     },
   },
   {
@@ -286,6 +303,23 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
       if (await exists(inLaunch)) return inLaunch;
       return inDay;
     };
+    // 按 offset/length 取一段。没给参数时：read_file 照旧整份（超长交给 clip），read_doc 一律分段，好接着读。
+    const paged = (text, args, always) => {
+      const total = text.length;
+      const has = always || args.offset != null || args.length != null;
+      if (!has) return { body: clip(text), meta: total + ' 字符' };
+      const from = Math.min(Math.max(Math.trunc(Number(args.offset)) || 0, 0), Math.max(0, total - 1));
+      const size = Math.min(Math.max(Math.trunc(Number(args.length)) || (always ? DOC_PAGE : MAX_TEXT), 500), 40000);
+      const to = Math.min(from + size, total);
+      const tail =
+        to < total
+          ? '\n\n…（全文 ' + total + ' 字符，这一段是第 ' + (from + 1) + '–' + to + ' 字符；接着读用 offset=' + to + '）'
+          : from > 0
+            ? '\n\n…（全文 ' + total + ' 字符，已读完）'
+            : '';
+      const span = from > 0 || to < total ? '（' + (from + 1) + '–' + to + '）' : '';
+      return { body: text.slice(from, to) + tail, meta: total + ' 字符' + span };
+    };
     switch (name) {
       case 'shell': {
         const command = String(args.command ?? '').trim();
@@ -321,7 +355,9 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         const label = raw;
         try {
           const text = await fs.readFile(file, 'utf8');
-          return { ok: true, text: text ? clip(text) : '（文件为空）', brief: label, meta: text.length + ' 字符' };
+          if (!text) return { ok: true, text: '（文件为空）', brief: label, meta: '0 字符' };
+          const page = paged(text, args, true);
+          return { ok: true, text: page.body, brief: label, meta: page.meta };
         } catch (err) {
           return { ok: false, text: '读取失败：' + err.message, brief: label, meta: '失败' };
         }
@@ -336,12 +372,9 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           // .doc 会借本机 Word 转一次，中间文件放系统临时目录
           const { kind, text } = await extractDocument(file, { tmpDir: os.tmpdir() });
           const body = String(text ?? '').trim();
-          return {
-            ok: true,
-            text: body ? clip(body) : '（这个文件里没有可读的文字）',
-            brief: label,
-            meta: kind + ' · ' + body.length + ' 字符',
-          };
+          if (!body) return { ok: true, text: '（这个文件里没有可读的文字）', brief: label, meta: kind + ' · 0 字符' };
+          const page = paged(body, args, true);
+          return { ok: true, text: page.body, brief: label, meta: kind + ' · ' + page.meta };
         } catch (err) {
           const why = err.code === 'ENOENT' ? '找不到文件：' + raw + '（已按当天目录、工作区、启动目录找过）' : err.message;
           return { ok: false, text: '读不了：' + why, brief: label, meta: '失败' };

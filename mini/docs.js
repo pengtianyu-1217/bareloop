@@ -462,8 +462,17 @@ function runPowerShell(script, timeout = 60000) {
   });
 }
 
-/** 用本机 Word 把 .doc / 坏 PDF 另存成 docx，再交给 docx 解析。 */
+/**
+ * .doc 转出来的文本按 路径+大小+修改时间 缓存：分段翻页时不要每次都开一次 Word（一次要五秒多）。
+ */
+const WORD_CACHE = new Map();
+
+/** 用本机 Word 把 .doc 另存成 docx，再交给 docx 解析。 */
 async function viaWord(file, tmpDir) {
+  const st = await fs.stat(file).catch(() => null);
+  const key = st ? file + '|' + st.size + '|' + st.mtimeMs : file;
+  const hit = WORD_CACHE.get(key);
+  if (hit) return hit;
   const out = path.join(tmpDir, 'converted-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.docx');
   const q = (s) => String(s).replace(/'/g, "''");
   const script =
@@ -484,7 +493,10 @@ async function viaWord(file, tmpDir) {
   }
   const buf = await fs.readFile(out);
   await fs.unlink(out).catch(() => {});
-  return docxToText(buf);
+  const text = docxToText(buf);
+  if (WORD_CACHE.size > 8) WORD_CACHE.clear(); // 只留最近几张，别把内存撑大
+  WORD_CACHE.set(key, text);
+  return text;
 }
 
 // ── 入口 ─────────────────────────────────────────────────────

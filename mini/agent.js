@@ -11,7 +11,7 @@ import { saveModel } from './config.js';
 const MAX_STEPS = Number(process.env.MINI_MAX_STEPS) || 50;
 const KEEP_ROUNDS = Number(process.env.MINI_KEEP_ROUNDS) || 8; // 上下文里保留最近几轮原文
 const COMPACT_TOKENS = Number(process.env.MINI_COMPACT_TOKENS) || 24000; // 超过就压缩
-const TOOL_OUTPUT_LIMIT = 2000; // 工具输出超过这么多字符就落盘，上下文只留路径和开头
+const TOOL_OUTPUT_LIMIT = 12000; // 工具输出超过这么多字符就落盘，上下文只留路径和开头（与 read_file / read_doc 单次上限对齐）
 // 只读工具之间没有依赖，同一个回合里可以并行执行
 const READONLY_TOOLS = new Set(['read_file', 'read_doc', 'read_image', 'notebook_list', 'notebook_read', 'memory_read']);
 
@@ -49,7 +49,8 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '- read_file / write_file：读写任意文本文件。',
     '- read_doc：把 Word / Excel / PowerPoint / PDF / html / zip 读成文本，用户丢过来的这类文件用它读，不要自己现写解析脚本。中文 PDF 常是 CID 编码读不出，遇到就照实说明并建议另存成 docx。',
     '- read_image：看图片（截图、照片、图表、界面）。它能自己回答关于图的问题，想省事就带一个 question。',
-    '- 用户消息里的 [文件] 名字 / [图片] 名字 是他刚传进来的附件，就在当天目录里：文档用 read_doc，图片用 read_image。看到这类标记先读，不要猜内容。',
+    '- 用户消息里的 [文件] 名字 / [图片] 名字 是他刚传进来的附件，就在当天目录里：文件（Word / Excel / PPT / PDF / md / txt 都算）用 read_doc，图片用 read_image。看到这类标记先用工具读，不要猜内容，也不要用 shell 的 Get-Content 去读它。',
+    '- read_doc / read_file 读长文档会分段：一段结尾会写“接着读用 offset=…”，要看后面的内容就带 offset 再读一次，别换别的办法绕。',
     '- notebook_list / notebook_read / notebook_write / notebook_append：读写记事本文件夹。',
     '- memory_read / memory_write：读写长期记忆（索引 MEMORY.md 和 topics/ 下的主题文件）。',
     '- finish：宣布目标完成，并带上值得长期记住的事实。',
@@ -320,6 +321,8 @@ export class Agent extends EventEmitter {
           tools: toolDefinitions,
           signal,
           onDelta: (d) => this.emit('delta', d),
+          onRetry: (info) =>
+            this.emit('notice', '接口没通（' + info.reason + '），' + (info.delay / 1000).toFixed(1) + ' 秒后重试第 ' + info.attempt + ' 次'),
         });
         // 思考内容单独存一份：只给界面看，不进上下文，免得又被传回接口
         const reasoning = String(full.reasoning || '');

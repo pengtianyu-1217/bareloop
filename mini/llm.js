@@ -1,25 +1,73 @@
 /**
  * OpenAI 兼容接口的流式客户端：产出思考增量、正文增量，以及完整的 assistant 消息。
+ * 网络抖一下、网关偶发 5xx 时自己退避重试几次，别让一轮对话白跑。
  */
-export async function streamChat({ config, messages, tools, signal, onDelta }) {
+const RETRY_DELAYS = [800, 2000, 4000]; // 第 1/2/3 次重试前等多久（毫秒）
+const RETRY_STATUS = new Set([408, 409, 425, 426, 429, 500, 502, 503, 504]);
+
+function abortError() {
+  const err = new Error('已中断');
+  err.name = 'AbortError';
+  return err;
+}
+
+/** 等一会儿再重试；用户中断就立刻抛出来，不要拖到等完。 */
+function pause(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * 发请求。只在这一步重试：还没开始收流式内容，重试不会重复半截正文。
+ * 收流中途断了就不在这里重试——那会把这轮已经吐出去的内容再吐一遍。
+ */
+async function request({ config, body, signal, onRetry }) {
+  for (let attempt = 0; ; attempt++) {
+    let res;
+    try {
+      res = await fetch(config.baseURL + '/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey },
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted || err?.name === 'AbortError') throw err;
+      if (attempt >= RETRY_DELAYS.length) throw err;
+      const delay = RETRY_DELAYS[attempt];
+      onRetry?.({ attempt: attempt + 1, delay, reason: '网络错误：' + err.message });
+      await pause(delay, signal);
+      continue;
+    }
+    if (res.ok) return res;
+    const detail = await res.text().catch(() => '');
+    if (!RETRY_STATUS.has(res.status) || attempt >= RETRY_DELAYS.length) {
+      throw new Error('模型请求失败 (' + res.status + ')：' + detail.slice(0, 500));
+    }
+    const delay = RETRY_DELAYS[attempt];
+    onRetry?.({ attempt: attempt + 1, delay, reason: 'HTTP ' + res.status });
+    await pause(delay, signal);
+  }
+}
+
+export async function streamChat({ config, messages, tools, signal, onDelta, onRetry }) {
   const body = { model: config.model, messages, stream: true };
   if (tools?.length) {
     body.tools = tools;
     body.tool_choice = 'auto';
   }
 
-  const res = await fetch(config.baseURL + '/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey },
-    body: JSON.stringify(body),
-    signal,
-  });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error('模型请求失败 (' + res.status + ')：' + text.slice(0, 500));
-  }
-
+  const res = await request({ config, body, signal, onRetry });
   const ctype = res.headers.get('content-type') || '';
   let message;
   if (ctype.includes('text/event-stream')) {

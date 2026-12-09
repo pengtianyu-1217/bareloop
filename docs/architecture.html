@@ -595,7 +595,7 @@ tools = 18 个工具的定义                    ← 单独一段，不在 messa
         <tr>
           <td class="lead">改几行代码先写个补丁脚本再跑它</td>
           <td><code>edit_file</code> 给路径、旧片段、新片段，唯一匹配才替换，其余情况一律报错且不动文件。</td>
-          <td>一个 103 步的会话里，52 步是"写脚本 → 跑脚本"这一对，25 个产物全是这类一次性脚本。</td>
+          <td>一个 103 步的会话里，52 步是"写脚本 → 跑脚本"这一对；29 次 write_file 涉及 26 个文件，其中 25 个是这类一次性脚本。</td>
         </tr>
         <tr>
           <td class="lead">撞到 50 步上限直接停</td>
@@ -639,7 +639,7 @@ tools = 18 个工具的定义                    ← 单独一段，不在 messa
       </thead>
       <tbody>
         <tr><td class="lead">1</td><td>4874</td><td>0</td><td>—</td><td>并列 8 个 read_file</td></tr>
-        <tr><td class="lead">2</td><td>6064</td><td>4864</td><td>80%</td><td>超阈值，回收 6 条</td></tr>
+        <tr><td class="lead">2</td><td>6064</td><td>4864</td><td>80%</td><td>超阈值，开始回收</td></tr>
         <tr><td class="lead">3</td><td>6271</td><td>6016</td><td>96%</td><td>grep</td></tr>
         <tr><td class="lead">4</td><td>6392</td><td>6144</td><td>96%</td><td>glob</td></tr>
         <tr><td class="lead">5</td><td>6553</td><td>5376</td><td>82%</td><td>shell</td></tr>

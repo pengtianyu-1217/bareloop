@@ -195,7 +195,7 @@ export const toolDefinitions = [
     function: {
       name: 'finish',
       description:
-        '宣布目标完成。summary 里说清：做了什么、结果在哪里、哪些没做成。memory 填这次值得跨会话记住的事实，每条一句话；没有就传空数组。',
+        '宣布目标完成。summary 里说清：做了什么、结果在哪里、哪些没做成。结论如果来自网络（web_search 或 shell 抓的页面），在对应句子后标 [1]，并在末尾单独一行「来源：[1] 标题或站点 链接」把 URL 原样列出。memory 填这次值得跨会话记住的事实，每条一句话；没有就传空数组。',
       parameters: {
         type: 'object',
         properties: {

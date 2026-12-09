@@ -28,8 +28,9 @@ export async function streamChat({ config, messages, tools, signal, onDelta }) {
     const json = await res.json();
     const m = json.choices?.[0]?.message;
     if (!m) throw new Error('模型返回为空：' + JSON.stringify(json).slice(0, 300));
+    if (m.reasoning_content) onDelta?.({ type: 'reasoning', delta: m.reasoning_content });
     if (m.content) onDelta?.({ type: 'text', delta: m.content });
-    message = { role: 'assistant', content: m.content ?? '', tool_calls: m.tool_calls };
+    message = { role: 'assistant', content: m.content ?? '', tool_calls: m.tool_calls, reasoning: m.reasoning_content || '' };
   }
 
   if (!message.tool_calls?.length) delete message.tool_calls;
@@ -42,6 +43,7 @@ async function readEventStream(body, onDelta) {
   const decoder = new TextDecoder();
   let buf = '';
   let content = '';
+  let reasoning = '';
   const calls = new Map();
 
   for (;;) {
@@ -65,7 +67,10 @@ async function readEventStream(body, onDelta) {
       const d = ev.choices?.[0]?.delta;
       if (!d) continue;
 
-      if (d.reasoning_content) onDelta?.({ type: 'reasoning', delta: d.reasoning_content });
+      if (d.reasoning_content) {
+        reasoning += d.reasoning_content;
+        onDelta?.({ type: 'reasoning', delta: d.reasoning_content });
+      }
       if (d.content) {
         content += d.content;
         onDelta?.({ type: 'text', delta: d.content });
@@ -87,5 +92,10 @@ async function readEventStream(body, onDelta) {
   const toolCalls = [...calls.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([idx, c]) => ({ ...c, id: c.id || 'call_' + idx }));
-  return { role: 'assistant', content, tool_calls: toolCalls.length ? toolCalls : undefined };
+  return {
+    role: 'assistant',
+    content,
+    tool_calls: toolCalls.length ? toolCalls : undefined,
+    reasoning: reasoning || undefined,
+  };
 }

@@ -146,12 +146,18 @@ function history(limit) {
   const usable = rounds.filter((round) => round.some((ev) => ev.type === 'user'));
   return usable.slice(-limit).map((round) =>
     round
-      .map((ev) => {
+      .flatMap((ev) => {
         if (ev.type === 'user') return { kind: 'user', text: String(ev.content ?? '') };
         if (ev.type === 'assistant') {
           const calls = ev.message?.tool_calls || [];
           for (const c of calls) names.set(c.id, c.function?.name || '?');
-          return { kind: 'assistant', text: String(ev.message?.content ?? '') };
+          const text = String(ev.message?.content ?? '');
+          const think = ev.reasoning ? clip(String(ev.reasoning), 4000) : '';
+          const items = [];
+          if (think) items.push({ kind: 'reasoning', text: think });
+          // 只有工具调用、没有正文的那一步，不留一个空气泡
+          if (text) items.push({ kind: 'assistant', text });
+          return items;
         }
         if (ev.type === 'tool') {
           return { kind: 'tool', name: names.get(ev.tool_call_id) || '工具', text: clip(ev.content, 1200) };

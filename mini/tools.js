@@ -318,6 +318,23 @@ export const toolDefinitions = [
   {
     type: 'function',
     function: {
+      name: 'edit_file',
+      description:
+        '改已有文件里的一小段：给出要替换的原文和替换后的内容，别整份重写。old 必须原样照抄（含缩进和换行）且在文件里只出现一次，多处重复就多带几行上下文。改几行代码用它，不要写临时脚本去改文件。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: str('文件路径，同 write_file。'),
+          old: str('要被替换掉的原文，原样照抄，且在文件里唯一。'),
+          new: str('替换成的内容；只想删掉就传空字符串。'),
+        },
+        required: ['path', 'old', 'new'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'notebook_list',
       description: '列出记事本文件夹里的文件和目录（递归）。',
       parameters: { type: 'object', properties: {} },
@@ -823,6 +840,36 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           return { ok: true, text: '已写入 ' + file + '（' + content.length + ' 字符）。', meta: content.length + ' 字符' };
         } catch (err) {
           return { ok: false, text: '写入失败：' + err.message, meta: '失败' };
+        }
+      }
+
+      case 'edit_file': {
+        const raw = String(args.path ?? '');
+        const file = await resolveRead(raw);
+        if (!(await exists(file))) return { ok: false, text: '找不到文件：' + raw, meta: '失败' };
+        const oldText = String(args.old ?? '');
+        const newText = String(args.new ?? '');
+        if (!oldText) return { ok: false, text: 'old 不能为空：要给出一段要被替换掉的原文。', meta: '未执行' };
+        if (oldText === newText) return { ok: false, text: 'old 和 new 一模一样，没有改动。', meta: '未执行' };
+        try {
+          const text = await fs.readFile(file, 'utf8');
+          const at = text.indexOf(oldText);
+          if (at < 0) return { ok: false, text: '文件里没有这段原文：要原样照抄，缩进和换行都得对得上。', meta: '没找到' };
+          const second = text.indexOf(oldText, at + 1);
+          if (second >= 0) {
+            const times = text.split(oldText).length - 1;
+            return { ok: false, text: '这段在文件里出现 ' + times + ' 次，不确定改哪一处：多带几行上下文，让它只出现一次。', meta: '不唯一' };
+          }
+          const out = text.slice(0, at) + newText + text.slice(at + oldText.length);
+          await fs.writeFile(file, out, 'utf8');
+          const line = text.slice(0, at).split('\n').length;
+          return {
+            ok: true,
+            text: '已改 ' + file + ' 第 ' + line + ' 行：' + oldText.length + ' 字符 → ' + newText.length + ' 字符，全文 ' + out.length + ' 字符。',
+            meta: '第 ' + line + ' 行',
+          };
+        } catch (err) {
+          return { ok: false, text: '修改失败：' + err.message, meta: '失败' };
         }
       }
 

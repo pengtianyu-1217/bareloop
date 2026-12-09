@@ -940,7 +940,10 @@
     document.body.classList.add('dropping');
   });
   window.addEventListener('dragover', function (e) {
-    if (hasFiles(e)) e.preventDefault();
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    // 经过子元素时 dragenter/dragleave 可能对不上，这里兜一手，别让高亮卡住
+    if (!document.body.classList.contains('dropping')) document.body.classList.add('dropping');
   });
   window.addEventListener('dragleave', function () {
     dragDepth = Math.max(0, dragDepth - 1);

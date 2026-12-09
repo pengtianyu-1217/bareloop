@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { dayString } from './util.js';
 
 /**
  * 长期记忆：一份小索引（每次注入上下文）+ topics/ 下按需读的主题文件。
@@ -11,11 +12,6 @@ export const MEMORY_MAX_LINES = 40;
 export const MEMORY_MAX_BYTES = 2048;
 
 const indexFile = (dir) => path.join(dir, INDEX_NAME);
-
-function today() {
-  const d = new Date();
-  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-}
 
 export async function readIndex(memoryDir) {
   try {
@@ -44,7 +40,7 @@ export async function appendEntries(memoryDir, entries) {
   const next =
     head.replace(/\n+$/, '') +
     '\n' +
-    list.map((e) => '- ' + e.replace(/\s*\n\s*/g, ' ') + ' （' + today() + '）').join('\n') +
+    list.map((e) => '- ' + e.replace(/\s*\n\s*/g, ' ') + ' （' + dayString() + '）').join('\n') +
     '\n';
   const over = overLimit(next);
   if (over) return { added: 0, error: over };

@@ -6,6 +6,7 @@ import { extractDocument } from './docs.js';
 import { describeImage } from './vision.js';
 import { fetchPage, search } from './web.js';
 import { INDEX_NAME, overLimit } from './memory.js';
+import { exists, oneLine } from './util.js';
 
 const MAX_TEXT = 12_000; // 交给模型的最大字符数
 const DOC_PAGE = 11_000; // read_doc 一段的默认长度：给结尾的分段提示留余量，别撞上 agent 的 12000 落盘线
@@ -98,11 +99,6 @@ function addSource(store, item, query) {
   return { id };
 }
 
-function cutText(s, n) {
-  const t = String(s || '').replace(/\s+/g, ' ').trim();
-  return t.length > n ? t.slice(0, n) + '…' : t;
-}
-
 function hostOf(url) {
   try {
     return new URL(url).host.replace(/^www\./, '');
@@ -115,14 +111,14 @@ function hostOf(url) {
 function buildCard({ query, rows, host }) {
   const inventory = /排名|榜单|盘点|对比|都有哪些|全列表|top\s*\d+|best\s+/i.test(query);
   const head =
-    '「' + cutText(query, 40) + '」' + rows.length + ' 条（' + (host === '缓存' ? '缓存' : host.replace('https://', '')) +
+    '「' + oneLine(query, 40) + '」' + rows.length + ' 条（' + (host === '缓存' ? '缓存' : host.replace('https://', '')) +
     '）编号稳定，细节用 source_read' +
     (inventory ? '\n⚠ 这类盘点/排名结果只是抽样，不是完整清单：要全就去结构化来源（HF/魔搭/GitHub/官方站）' : '');
   const cells = rows.map((row) => ({
     id: row.id,
-    title: cutText(row.title, 24),
-    host: cutText(hostOf(row.url), 18),
-    snippet: cutText(row.snippet, 30),
+    title: oneLine(row.title, 24),
+    host: oneLine(hostOf(row.url), 18),
+    snippet: oneLine(row.snippet, 30),
   }));
   const line = (c, withHost, withSnippet) =>
     [c.id, c.title, withHost ? c.host : '', withSnippet ? c.snippet : ''].filter(Boolean).join(' │ ');
@@ -496,10 +492,6 @@ function runProcess(file, args, { cwd, timeoutMs, signal }) {
   });
 }
 
-const exists = (p) => fs.access(p).then(() => true, () => false);
-
-/** 只允许访问记事本文件夹内部。 */
-
 // ── 检索：grep / glob ─────────────────────────────────────────
 
 // 这些目录里翻文件没意义，只会拖慢速度并且把上下文塞满
@@ -637,7 +629,7 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
     switch (name) {
       case 'shell': {
         const command = String(args.command ?? '').trim();
-        if (!command) return { ok: false, text: '命令为空，未执行。', brief: '空命令', meta: '未执行' };
+        if (!command) return { ok: false, text: '命令为空，未执行。', meta: '未执行' };
         const r = await runProcess(
           'powershell.exe',
           ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_PREFIX + command],
@@ -657,7 +649,6 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         return {
           ok: !r.aborted && !r.timedOut && r.exitCode === 0,
           text,
-          brief: command.split('\n')[0].slice(0, 80),
           output: [stdout, stderr].filter(Boolean).join('\n'),
           meta: 'exit ' + (r.exitCode ?? '?') + ' · ' + (r.ms / 1000).toFixed(2) + 's',
         };
@@ -666,39 +657,37 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
       case 'read_file': {
         const raw = String(args.path ?? '');
         const file = await resolveRead(raw);
-        const label = raw;
         try {
           const text = await fs.readFile(file, 'utf8');
-          if (!text) return { ok: true, text: '（文件为空）', brief: label, meta: '0 字符' };
+          if (!text) return { ok: true, text: '（文件为空）', meta: '0 字符' };
           const page = paged(text, args, true);
-          return { ok: true, text: page.body, brief: label, meta: page.meta };
+          return { ok: true, text: page.body, meta: page.meta };
         } catch (err) {
-          return { ok: false, text: '读取失败：' + err.message, brief: label, meta: '失败' };
+          return { ok: false, text: '读取失败：' + err.message, meta: '失败' };
         }
       }
 
       case 'read_doc': {
         const raw = String(args.path ?? '');
-        const label = raw;
-        if (signal?.aborted) return { ok: false, text: '已中断，没有读。', brief: label, meta: '中断' };
+        if (signal?.aborted) return { ok: false, text: '已中断，没有读。', meta: '中断' };
         const file = await resolveRead(raw);
         try {
           // .doc 会借本机 Word 转一次，中间文件放系统临时目录
           const { kind, text } = await extractDocument(file, { tmpDir: os.tmpdir() });
           const body = String(text ?? '').trim();
-          if (!body) return { ok: true, text: '（这个文件里没有可读的文字）', brief: label, meta: kind + ' · 0 字符' };
+          if (!body) return { ok: true, text: '（这个文件里没有可读的文字）', meta: kind + ' · 0 字符' };
           const page = paged(body, args, true);
-          return { ok: true, text: page.body, brief: label, meta: kind + ' · ' + page.meta };
+          return { ok: true, text: page.body, meta: kind + ' · ' + page.meta };
         } catch (err) {
           const why = err.code === 'ENOENT' ? '找不到文件：' + raw + '（已按当天目录、工作区、启动目录找过）' : err.message;
-          return { ok: false, text: '读不了：' + why, brief: label, meta: '失败' };
+          return { ok: false, text: '读不了：' + why, meta: '失败' };
         }
       }
 
       case 'web_search': {
         const q = String(args.query ?? '').trim();
-        if (!q) return { ok: false, text: '搜索词是空的，未搜索。', brief: '空查询', meta: '未执行' };
-        if (signal?.aborted) return { ok: false, text: '已中断，没有搜。', brief: q.slice(0, 60), meta: '中断' };
+        if (!q) return { ok: false, text: '搜索词是空的，未搜索。', meta: '未执行' };
+        if (signal?.aborted) return { ok: false, text: '已中断，没有搜。', meta: '中断' };
         // 一轮里的搜索预算：重复的查询不另算钱，但连续没结果或者次数用光就要停手
         const gate = ledgerFor(runId);
         const key = q.toLowerCase().replace(/\s+/g, ' ');
@@ -708,7 +697,6 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
             ok: false,
             text:
               '这一轮已经搜了 ' + gate.calls + ' 次，先别继续搜：知道站点就用 fetch_url 直取，榜单/排名/清单类去找结构化来源（HuggingFace、魔搭、GitHub、官方站）。真要再搜，先说明前面几次为什么没拿到。',
-            brief: q.slice(0, 60),
             meta: '超出预算',
           };
         }
@@ -717,7 +705,6 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
             ok: false,
             text:
               '连续 ' + gate.misses + ' 次没有可用结果，搜索这条路先停：换英文关键词、换数据源（fetch_url 或官方接口），或者直接说明没找到。',
-            brief: q.slice(0, 60),
             meta: '已熔断',
           };
         }
@@ -735,26 +722,25 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           return {
             ok: true,
             text: buildCard({ query: q, rows, host }),
-            brief: q.slice(0, 60),
             meta: rows.length + ' 条 · ' + (cached ? '缓存' : host.replace('https://', '')),
           };
         } catch (err) {
           gate.misses++;
-          return { ok: false, text: '搜索失败：' + err.message, brief: q.slice(0, 60), meta: '失败' };
+          return { ok: false, text: '搜索失败：' + err.message, meta: '失败' };
         }
       }
 
       case 'fetch_url': {
         const raw = String(args.url ?? '').trim();
         if (!/^https?:\/\//i.test(raw)) {
-          return { ok: false, text: '只认 http:// 或 https:// 开头的完整网址：' + (raw || '（空）'), brief: raw.slice(0, 60), meta: '网址无效' };
+          return { ok: false, text: '只认 http:// 或 https:// 开头的完整网址：' + (raw || '（空）'), meta: '网址无效' };
         }
-        if (signal?.aborted) return { ok: false, text: '已中断，没有取。', brief: raw.slice(0, 60), meta: '中断' };
+        if (signal?.aborted) return { ok: false, text: '已中断，没有取。', meta: '中断' };
         const max = Math.min(Math.max(Math.trunc(Number(args.max_chars)) || 6000, 500), 6000);
         try {
           const page = await fetchPage(raw, { signal, max });
           const body = String(page.text || '').trim();
-          if (!body) return { ok: true, text: '（这个页面没有可读的正文，可能是脚本渲染的）', brief: raw.slice(0, 60), meta: '空页面' };
+          if (!body) return { ok: true, text: '（这个页面没有可读的正文，可能是脚本渲染的）', meta: '空页面' };
           // 直取的页面也进来源库，引用时和搜索结果一样用 sN
           const store = await readSources(base);
           const { id } = addSource(
@@ -771,11 +757,10 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           return {
             ok: true,
             text: id + ' │ ' + raw + '\n' + body,
-            brief: raw.replace(/^https?:\/\//, '').slice(0, 60),
             meta: page.bytes + ' KB · ' + page.chars + ' 字',
           };
         } catch (err) {
-          return { ok: false, text: '取不到：' + err.message, brief: raw.slice(0, 60), meta: '失败' };
+          return { ok: false, text: '取不到：' + err.message, meta: '失败' };
         }
       }
 
@@ -786,7 +771,7 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           const id = normalizeId(one);
           if (id && !ids.includes(id)) ids.push(id);
         }
-        if (!ids.length) return { ok: false, text: '没给编号，例如 ids: ["s1","s4"]。', brief: '空编号', meta: '未执行' };
+        if (!ids.length) return { ok: false, text: '没给编号，例如 ids: ["s1","s4"]。', meta: '未执行' };
         const store = await readSources(base);
         const parts = [];
         const missing = [];
@@ -804,17 +789,15 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         return {
           ok: parts.length > 0,
           text: parts.length ? clip(parts.join('\n\n')) : '来源库里没有这些编号，重新搜一次。',
-          brief: ids.join(' '),
           meta: ids.length - missing.length + ' 条',
         };
       }
 
       case 'read_image': {
         const raw = String(args.path ?? '');
-        const label = raw;
-        if (signal?.aborted) return { ok: false, text: '已中断，没有看。', brief: label, meta: '中断' };
+        if (signal?.aborted) return { ok: false, text: '已中断，没有看。', meta: '中断' };
         if (!config?.baseURL || !config?.apiKey) {
-          return { ok: false, text: '没有模型配置，看不了图。', brief: label, meta: '未配置' };
+          return { ok: false, text: '没有模型配置，看不了图。', meta: '未配置' };
         }
         const file = await resolveRead(raw);
         try {
@@ -824,26 +807,24 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           return {
             ok: true,
             text: body ? clip(body) : '（模型没说出图里有什么）',
-            brief: label,
             meta: model.split('/').pop() + ' · ' + Math.round(bytes / 1024) + ' KB',
           };
         } catch (err) {
           const why = err.code === 'ENOENT' ? '找不到文件：' + raw + '（已按当天目录、工作区、启动目录找过）' : err.message;
-          return { ok: false, text: '看不了：' + why, brief: label, meta: '失败' };
+          return { ok: false, text: '看不了：' + why, meta: '失败' };
         }
       }
 
       case 'write_file': {
         const raw = String(args.path ?? '');
         const file = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(base, raw);
-        const label = raw;
         const content = String(args.content ?? '');
         try {
           await fs.mkdir(path.dirname(file), { recursive: true });
           await fs.writeFile(file, content, 'utf8');
-          return { ok: true, text: '已写入 ' + file + '（' + content.length + ' 字符）。', brief: label, meta: content.length + ' 字符' };
+          return { ok: true, text: '已写入 ' + file + '（' + content.length + ' 字符）。', meta: content.length + ' 字符' };
         } catch (err) {
-          return { ok: false, text: '写入失败：' + err.message, brief: label, meta: '失败' };
+          return { ok: false, text: '写入失败：' + err.message, meta: '失败' };
         }
       }
 
@@ -870,7 +851,6 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         return {
           ok: true,
           text: lines.length ? lines.join('\n') : '（记事本文件夹是空的）',
-          brief: path.basename(notebookDir) + '/',
           meta: lines.length + ' 项',
         };
       }
@@ -878,29 +858,29 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
       case 'notebook_read': {
         const name = String(args.name ?? '');
         const file = inside(notebookDir, name);
-        if (!file) return { ok: false, text: '名字无效：只能读记事本文件夹里的文件。', brief: name, meta: '拒绝' };
+        if (!file) return { ok: false, text: '名字无效：只能读记事本文件夹里的文件。', meta: '拒绝' };
         try {
           const text = await fs.readFile(file, 'utf8');
-          return { ok: true, text: text ? clip(text) : '（文件为空）', brief: name, meta: text.length + ' 字符' };
+          return { ok: true, text: text ? clip(text) : '（文件为空）', meta: text.length + ' 字符' };
         } catch {
-          return { ok: false, text: '记事本里没有这个文件：' + name, brief: name, meta: '不存在' };
+          return { ok: false, text: '记事本里没有这个文件：' + name, meta: '不存在' };
         }
       }
 
       case 'notebook_write': {
         const name = String(args.name ?? '');
         const file = inside(notebookDir, name);
-        if (!file) return { ok: false, text: '名字无效：只能写记事本文件夹里的文件。', brief: name, meta: '拒绝' };
+        if (!file) return { ok: false, text: '名字无效：只能写记事本文件夹里的文件。', meta: '拒绝' };
         const content = String(args.content ?? '');
         await fs.mkdir(path.dirname(file), { recursive: true });
         await fs.writeFile(file, content, 'utf8');
-        return { ok: true, text: '已写入记事本 ' + name + '（' + content.length + ' 字符）。', brief: name, meta: content.length + ' 字符' };
+        return { ok: true, text: '已写入记事本 ' + name + '（' + content.length + ' 字符）。', meta: content.length + ' 字符' };
       }
 
       case 'notebook_append': {
         const name = String(args.name ?? '');
         const file = inside(notebookDir, name);
-        if (!file) return { ok: false, text: '名字无效：只能写记事本文件夹里的文件。', brief: name, meta: '拒绝' };
+        if (!file) return { ok: false, text: '名字无效：只能写记事本文件夹里的文件。', meta: '拒绝' };
         const content = String(args.content ?? '');
         await fs.mkdir(path.dirname(file), { recursive: true });
         let prefix = '';
@@ -911,25 +891,25 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           /* 文件还不存在 */
         }
         await fs.appendFile(file, prefix + content.replace(/\n+$/, '') + '\n', 'utf8');
-        return { ok: true, text: '已追加到记事本 ' + name + '（' + content.length + ' 字符）。', brief: name, meta: content.length + ' 字符' };
+        return { ok: true, text: '已追加到记事本 ' + name + '（' + content.length + ' 字符）。', meta: content.length + ' 字符' };
       }
 
       case 'memory_read': {
         const name = String(args.name ?? '');
         const file = inside(memoryDir, name);
-        if (!file) return { ok: false, text: '名字无效：只能读记忆文件夹里的文件。', brief: name, meta: '拒绝' };
+        if (!file) return { ok: false, text: '名字无效：只能读记忆文件夹里的文件。', meta: '拒绝' };
         try {
           const text = await fs.readFile(file, 'utf8');
-          return { ok: true, text: text ? clip(text) : '（文件为空）', brief: name, meta: text.length + ' 字符' };
+          return { ok: true, text: text ? clip(text) : '（文件为空）', meta: text.length + ' 字符' };
         } catch {
-          return { ok: false, text: '记忆里没有这个文件：' + name, brief: name, meta: '不存在' };
+          return { ok: false, text: '记忆里没有这个文件：' + name, meta: '不存在' };
         }
       }
 
       case 'memory_write': {
         const name = String(args.name ?? '');
         const file = inside(memoryDir, name);
-        if (!file) return { ok: false, text: '名字无效：只能写记忆文件夹里的文件。', brief: name, meta: '拒绝' };
+        if (!file) return { ok: false, text: '名字无效：只能写记忆文件夹里的文件。', meta: '拒绝' };
         const content = String(args.content ?? '');
         if (path.basename(file) === INDEX_NAME) {
           const over = overLimit(content);
@@ -937,20 +917,19 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
             return {
               ok: false,
               text: '不能写入：' + over + '。先用 memory_read 读一遍，合并同类项、删掉过期条目，再写。',
-              brief: name,
               meta: '超上限',
             };
           }
         }
         await fs.mkdir(path.dirname(file), { recursive: true });
         await fs.writeFile(file, content, 'utf8');
-        return { ok: true, text: '已写入记忆 ' + name + '（' + content.length + ' 字符）。', brief: name, meta: content.length + ' 字符' };
+        return { ok: true, text: '已写入记忆 ' + name + '（' + content.length + ' 字符）。', meta: content.length + ' 字符' };
       }
 
 
       case 'grep': {
         const raw = String(args.pattern ?? '');
-        if (!raw.trim()) return { ok: false, text: 'pattern 为空，没搜。', brief: '空查询', meta: '未执行' };
+        if (!raw.trim()) return { ok: false, text: 'pattern 为空，没搜。', meta: '未执行' };
         const flags = args.ignore_case ? 'im' : 'm';
         let re;
         try {
@@ -959,7 +938,7 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           re = new RegExp(raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags); // 写坏的正则当字面量找
         }
         const root = await resolveRead(String(args.path ?? '.'));
-        if (!(await exists(root))) return { ok: false, text: '目录不存在：' + root, brief: String(args.path ?? '.'), meta: '不存在' };
+        if (!(await exists(root))) return { ok: false, text: '目录不存在：' + root, meta: '不存在' };
         const only = args.glob ? globToRegExp(args.glob) : null;
         const limit = Math.min(Math.max(Math.trunc(Number(args.limit)) || GREP_LIMIT, 1), 300);
         const around = Math.min(Math.max(Math.trunc(Number(args.context)) || 0, 0), 3);
@@ -994,7 +973,6 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           return {
             ok: true,
             text: root + '：没找到「' + raw + '」（扫了 ' + scanned + ' 个文件）。换个词，或者先用 glob 看有什么文件。',
-            brief: raw,
             meta: '0 条',
           };
         }
@@ -1002,33 +980,32 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         return {
           ok: true,
           text: root + '（扫了 ' + scanned + ' 个文件）：\n' + hits.join('\n') + more,
-          brief: raw,
           meta: hits.length + ' 条',
         };
       }
 
       case 'glob': {
         const pattern = String(args.pattern ?? '').trim();
-        if (!pattern) return { ok: false, text: 'pattern 为空，没列。', brief: '空模式', meta: '未执行' };
+        if (!pattern) return { ok: false, text: 'pattern 为空，没列。', meta: '未执行' };
         const root = await resolveRead(String(args.path ?? '.'));
-        if (!(await exists(root))) return { ok: false, text: '目录不存在：' + root, brief: String(args.path ?? '.'), meta: '不存在' };
+        if (!(await exists(root))) return { ok: false, text: '目录不存在：' + root, meta: '不存在' };
         const re = globToRegExp(pattern);
         const limit = Math.min(Math.max(Math.trunc(Number(args.limit)) || GLOB_LIMIT, 1), 500);
         const { files, truncated } = await walkFiles(root, { signal });
         const matched = files.filter((f) => re.test(f.rel)).sort((a, b) => b.mtime - a.mtime);
         if (!matched.length) {
-          return { ok: true, text: root + '：没有匹配 ' + pattern + ' 的文件（看了 ' + files.length + ' 个）。', brief: pattern, meta: '0 个' };
+          return { ok: true, text: root + '：没有匹配 ' + pattern + ' 的文件（看了 ' + files.length + ' 个）。', meta: '0 个' };
         }
         const shown = matched.slice(0, limit);
         const body = shown.map((f) => f.rel + '  ' + sizeOf(f.size)).join('\n');
         const tail =
           (matched.length > shown.length ? '\n…共 ' + matched.length + ' 个，只列了最近的 ' + shown.length + ' 个' : '') +
           (truncated ? '\n（目录太大，只走到了前 ' + WALK_MAX_FILES + ' 个文件）' : '');
-        return { ok: true, text: root + '：\n' + body + tail, brief: pattern, meta: shown.length + ' 个' };
+        return { ok: true, text: root + '：\n' + body + tail, meta: shown.length + ' 个' };
       }
 
       default:
-        return { ok: false, text: '未知工具：' + name, brief: name, meta: '未知' };
+        return { ok: false, text: '未知工具：' + name, meta: '未知' };
     }
   };
 }

@@ -7,6 +7,7 @@ import { toolDefinitions, createTools } from './tools.js';
 import { SessionStore, buildMessages, repair, estimateTokens } from './session.js';
 import { readIndex, appendEntries } from './memory.js';
 import { saveModel, modelInfo, readPricing, readApproval, saveApproval } from './config.js';
+import { dayString } from './util.js';
 
 const MAX_STEPS = Number(process.env.MINI_MAX_STEPS) || 50;
 export const KEEP_ROUNDS = Number(process.env.MINI_KEEP_ROUNDS) || 8; // 上下文里保留最近几轮原文
@@ -29,10 +30,6 @@ function costOf(u, price) {
 
 const SUMMARIZER =
   '你在压缩一段终端 agent 的对话记录。输出一段不超过 400 字的摘要，保留：用户的目标和约束、已经做了什么、关键决定和原因、产物的文件路径、还没做完的事。丢掉命令输出的细节、重复的尝试和客套话。只输出摘要正文，不要标题和解释。';
-
-function dayString(d) {
-  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-}
 
 /** 会话 id 是去掉冒点的 ISO 时间（UTC）；转成本地时间当目录名，例如 15-35-28-676。 */
 function sessionDirName(id) {
@@ -570,9 +567,9 @@ export class Agent extends EventEmitter {
           this.emit('tool', { name, args });
           let result;
           if (!parsed) {
-            result = { ok: false, text: '工具参数不是合法 JSON：' + raw.slice(0, 300), brief: raw.slice(0, 60), meta: '参数错误' };
+            result = { ok: false, text: '工具参数不是合法 JSON：' + raw.slice(0, 300), meta: '参数错误' };
           } else if (signal?.aborted) {
-            result = { ok: false, text: '（用户已中断，未执行）', brief: name, meta: '未执行' };
+            result = { ok: false, text: '（用户已中断，未执行）', meta: '未执行' };
           } else {
             // 「需要确认」档位：会改磁盘或者跑命令的调用先等用户点允许，只读工具直接放行
             const needs = this.approvalMode === 'confirm' && RISKY_TOOLS.has(name);
@@ -583,14 +580,13 @@ export class Agent extends EventEmitter {
                 text: signal?.aborted
                   ? '（用户已中断，这次 ' + name + ' 没有执行）'
                   : '用户没有允许这次 ' + name + '，它没有执行。换个不需要批准的做法；如果这一步确实必须做，就在 finish 的 summary 里说明卡在哪。',
-                brief: name,
                 meta: '未批准',
               };
             } else {
               try {
                 result = await this.execute(name, args, { signal, workDir: this.workDir, runId });
               } catch (err) {
-                result = { ok: false, text: '工具执行出错：' + err.message, brief: name, meta: '异常' };
+                result = { ok: false, text: '工具执行出错：' + err.message, meta: '异常' };
               }
             }
           }

@@ -20,6 +20,22 @@ const CACHE_TTL = 10 * 60 * 1000;
 const CACHE_MAX = 200;
 export const MAX_ITEMS = 10; // Bing 一次就给这么多，翻页也拿不到更多
 
+/** 发一个 GET 请求：UA、语言、超时和状态码错误都在这里统一处理。 */
+async function request(url, { accept, lang, timeoutMs, signal }) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const res = await fetch(url, {
+    headers: { 'User-Agent': UA, 'Accept-Language': lang, Accept: accept },
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    redirect: 'follow',
+  });
+  if (!res.ok) {
+    const err = new Error('HTTP ' + res.status);
+    err.status = res.status;
+    throw err;
+  }
+  return res;
+}
+
 const ENTITIES = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ensp: ' ', emsp: ' ', thinsp: ' ',
   mdash: '—', ndash: '–', hellip: '…', middot: '·', laquo: '«', raquo: '»', copy: '©', reg: '®',
@@ -140,21 +156,12 @@ function htmlToText(html) {
  * HTML 转成纯文本，最多返回 max 个字符。抓网页走这里，别用 PowerShell 的 Invoke-WebRequest。
  */
 export async function fetchPage(url, { signal, max = 6000 } = {}) {
-  const timeout = AbortSignal.timeout(PAGE_TIMEOUT);
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': UA,
-      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.7',
-      Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
-    },
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    redirect: 'follow',
+  const res = await request(url, {
+    accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
+    lang: 'zh-CN,zh;q=0.9,en;q=0.7',
+    timeoutMs: PAGE_TIMEOUT,
+    signal,
   });
-  if (!res.ok) {
-    const err = new Error('HTTP ' + res.status);
-    err.status = res.status;
-    throw err;
-  }
   const buf = Buffer.from(await res.arrayBuffer());
   const slice = buf.subarray(0, PAGE_MAX_BYTES);
   const charset = charsetOf(res.headers.get('content-type'), slice);
@@ -215,20 +222,12 @@ function cachePut(q, items) {
 /** 请求一次，返回条目数组。空 body 返回空数组，让上层重试。 */
 async function fetchOnce(host, q, want, signal) {
   const url = host + '/search?q=' + encodeURIComponent(q) + '&format=rss&count=' + want + '&setlang=zh-CN';
-  const timeout = AbortSignal.timeout(TIMEOUT_MS);
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': UA,
-      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
-      Accept: 'application/rss+xml,application/xml,text/xml,text/html;q=0.9',
-    },
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  const res = await request(url, {
+    accept: 'application/rss+xml,application/xml,text/xml,text/html;q=0.9',
+    lang: 'zh-CN,zh;q=0.9,en;q=0.6',
+    timeoutMs: TIMEOUT_MS,
+    signal,
   });
-  if (!res.ok) {
-    const err = new Error('HTTP ' + res.status);
-    err.status = res.status;
-    throw err;
-  }
   const body = await res.text();
   if (!body.trim()) return []; // 200 + 空 body：Bing 随机吞结果，交给重试
   if (/<item[\s>]/i.test(body)) return parseRss(body);

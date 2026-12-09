@@ -10,6 +10,7 @@ import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { Agent } from './agent.js';
 import { loadConfig, listModels, readSavedModel, readProviderOverride, saveProviderOverride, saveModel, readPricing, savePricing } from './config.js';
+import { exists, briefOf } from './util.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.MINI_PORT) || 8787;
@@ -66,11 +67,6 @@ function emit(obj) {
 }
 
 const runId = () => (current ? current.id : null);
-
-function briefOf(args) {
-  const raw = args && (args.command ?? args.path ?? args.name);
-  return String(raw == null ? '' : raw).split('\n')[0].slice(0, 120);
-}
 
 agent.on('thinking', () => emit({ type: 'thinking', run: runId() }));
 agent.on('delta', ({ type, delta }) => emit({ type: 'delta', run: runId(), kind: type, delta }));
@@ -212,15 +208,15 @@ function json(res, data, code) {
   res.end(body);
 }
 
-/** 读原始字节，用于上传；和 JSON 用各自的上限。 */
-function readRaw(req, limit) {
+/** 读原始字节；超过上限就断开连接，不往下解析。what 只用在错误提示里（文件 / 请求体）。 */
+function readBody(req, limit, what) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
       if (size > limit) {
-        reject(new Error('文件超过 ' + Math.round(limit / 1048576) + ' MB'));
+        reject(new Error(what + '超过 ' + Math.round(limit / 1048576) + ' MB'));
         req.destroy();
         return;
       }
@@ -239,8 +235,6 @@ function safeName(raw) {
   return clean.slice(0, 120);
 }
 
-const exists = (p) => fs.access(p).then(() => true, () => false);
-
 /** 重名就加序号，不覆盖已有文件。 */
 async function uniqueName(dir, name) {
   if (!(await exists(path.join(dir, name)))) return name;
@@ -253,29 +247,15 @@ async function uniqueName(dir, name) {
   return Date.now() + '-' + name;
 }
 
-function readJson(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-    req.on('data', (c) => {
-      size += c.length;
-      if (size > MAX_BODY) {
-        reject(new Error('请求体过大'));
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      if (!chunks.length) return resolve({});
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        reject(new Error('请求体不是合法 JSON'));
-      }
-    });
-    req.on('error', reject);
-  });
+/** 读 JSON 请求体；空体当 {}。 */
+async function readJson(req) {
+  const buf = await readBody(req, MAX_BODY, '请求体');
+  if (!buf.length) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    throw new Error('请求体不是合法 JSON');
+  }
 }
 
 async function openEvents(req, res) {
@@ -379,7 +359,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/api/upload') {
       const raw = safeName(url.searchParams.get('name'));
       if (!raw) return json(res, { ok: false, error: '文件名无效' }, 400);
-      const buf = await readRaw(req, MAX_UPLOAD);
+      const buf = await readBody(req, MAX_UPLOAD, '文件');
       await fs.mkdir(agent.workDir, { recursive: true });
       const name = await uniqueName(agent.workDir, raw);
       await fs.writeFile(path.join(agent.workDir, name), buf);

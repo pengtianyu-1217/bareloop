@@ -4,12 +4,12 @@ import chalk from 'chalk';
 import { Agent } from './agent.js';
 import { loadConfig } from './config.js';
 import { createLineRenderer } from './render.js';
+import { oneLine, briefOf } from './util.js';
 
 const FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const ICON = { shell: '⚡', read_file: '▸', grep: '⌕', glob: '⌗', write_file: '✎', notebook_list: '▤', notebook_read: '▤', notebook_write: '▤', notebook_append: '▤', memory_read: '◈', memory_write: '◈', finish: '✔' };
 const COMMANDS = ['/new', '/sessions', '/resume', '/history', '/exit'];
 
-const oneLine = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
 const timeOf = (ts) => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); };
 const roundsOf = (events) => { const rs = []; for (const ev of events) { if (ev.type === 'user' || !rs.length) rs.push([]); rs[rs.length - 1].push(ev); } return rs; };
 
@@ -76,7 +76,7 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   });
   agent.on('tool', ({ name, args }) => {
     spin.stop();
-    const brief = String(args.command ?? args.path ?? args.name ?? '').split('\n')[0].slice(0, 80);
+    const brief = briefOf(args, 80);
     write(chalk.dim('  │ ') + (ICON[name] || '•') + ' ' + chalk.bold(name) + (brief ? '  ' + chalk.dim(brief) : '') + '\n');
     if (name !== 'finish') spin.start('执行中');
   });
@@ -92,7 +92,7 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   agent.on('approve', (info) => {
     spin.stop();
     awaiting = info;
-    const brief = String(info.args?.command ?? info.args?.path ?? info.args?.name ?? '').split('\n')[0].slice(0, 90);
+    const brief = briefOf(info.args, 90);
     write('\n' + chalk.yellow('  ? ') + chalk.bold(info.name) + (brief ? '  ' + chalk.dim(brief) : '') + '\n');
     if (isTTY) {
       rl.setPrompt(chalk.dim('    允许执行吗？(y/N) '));

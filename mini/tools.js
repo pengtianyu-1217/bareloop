@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { extractDocument } from './docs.js';
+import { describeImage } from './vision.js';
 import { INDEX_NAME, overLimit } from './memory.js';
 
 const MAX_TEXT = 12_000; // 交给模型的最大字符数
@@ -55,6 +56,22 @@ export const toolDefinitions = [
       description:
         '把 Word（.docx/.doc）、Excel（.xlsx）、PowerPoint（.pptx）、PDF、html、zip 读成文本：Word 出 Markdown（标题、表格），Excel 按 sheet 出行号+Tab，PPT 按页出文字，zip 出目录。用户上传的文件用它读。PDF 只认文字层是普通编码的，中文 PDF 多是 CID 编码，会直接报错并建议另存成 docx。相对路径依次在当天目录、工作区、启动目录里找。',
       parameters: { type: 'object', properties: { path: str('文件路径。相对路径依次在当天目录、工作区、启动目录里找；绝对路径按原样使用。') }, required: ['path'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_image',
+      description:
+        '看图片：截图、照片、图表、界面、报错截图都能看，返回图里有什么。用户消息里的 [图片] 用它看；也可以带一个问题，只问图里某处。png/jpg/webp/gif/bmp，太大的图会自动缩一次。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: str('图片路径。相对路径依次在当天目录、工作区、启动目录里找；绝对路径按原样使用。'),
+          question: str('可选。想知道图里的什么，例如“这个报错是什么原因”“表里第三行数字是多少”；留空就整体描述。'),
+        },
+        required: ['path'],
+      },
     },
   },
   {
@@ -255,7 +272,7 @@ function inside(dir, name) {
   return target.startsWith(base + path.sep) ? target : null;
 }
 
-export function createTools({ cwd, workspaceDir, notebookDir, memoryDir }) {
+export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir, config }) {
   return async function execute(name, args, { signal, workDir } = {}) {
     const base = workDir || workspaceDir; // 相对路径的基准：工作区里当天的目录
     // 相对路径依次在当天目录、工作区、启动目录里找（read_file 和 read_doc 共用）
@@ -328,6 +345,30 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir }) {
         } catch (err) {
           const why = err.code === 'ENOENT' ? '找不到文件：' + raw + '（已按当天目录、工作区、启动目录找过）' : err.message;
           return { ok: false, text: '读不了：' + why, brief: label, meta: '失败' };
+        }
+      }
+
+      case 'read_image': {
+        const raw = String(args.path ?? '');
+        const label = raw;
+        if (signal?.aborted) return { ok: false, text: '已中断，没有看。', brief: label, meta: '中断' };
+        if (!config?.baseURL || !config?.apiKey) {
+          return { ok: false, text: '没有模型配置，看不了图。', brief: label, meta: '未配置' };
+        }
+        const file = await resolveRead(raw);
+        try {
+          const q = String(args.question ?? '').trim();
+          const { text, model, bytes } = await describeImage({ config, file, question: q, miniDir, signal });
+          const body = String(text ?? '').trim();
+          return {
+            ok: true,
+            text: body ? clip(body) : '（模型没说出图里有什么）',
+            brief: label,
+            meta: model.split('/').pop() + ' · ' + Math.round(bytes / 1024) + ' KB',
+          };
+        } catch (err) {
+          const why = err.code === 'ENOENT' ? '找不到文件：' + raw + '（已按当天目录、工作区、启动目录找过）' : err.message;
+          return { ok: false, text: '看不了：' + why, brief: label, meta: '失败' };
         }
       }
 

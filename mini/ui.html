@@ -185,6 +185,7 @@
   .notice { font-family: var(--font-mono); font-size: 11.5px; color: var(--soft); }
   .notice.bad { color: var(--bad); }
   .composer { flex: none; border-top: 1px solid var(--rule); background: var(--paper); padding: 10px 0 calc(12px + env(safe-area-inset-bottom)); }
+  body.dropping .composer { background: var(--accent-tint); box-shadow: inset 0 0 0 2px var(--accent-line); }
   .box {
     display: flex; align-items: flex-end; gap: 8px;
     background: var(--card); border: 1px solid var(--rule); border-radius: 14px;
@@ -861,9 +862,11 @@
       savedStatus = null;
     }
   }
+  var IMAGE_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
   function appendFileLine(name) {
     var kept = input.value.replace(/\s+$/, '');
-    input.value = (kept ? kept + '\n' : '') + '[文件] ' + name;
+    var tag = IMAGE_RE.test(name) ? '[图片] ' : '[文件] ';
+    input.value = (kept ? kept + '\n' : '') + tag + name;
     autosize();
     input.focus();
   }
@@ -893,7 +896,62 @@
   fileInput.addEventListener('change', function () {
     var files = Array.prototype.slice.call(fileInput.files || []);
     fileInput.value = '';
+    sendFiles(files);
+  });
+
+  function sendFiles(files) {
     files.reduce(function (p, f) { return p.then(function () { return upload(f); }); }, Promise.resolve());
+  }
+
+  // 粘贴截图：剪贴板里有图就上传，纯文字粘贴照旧
+  function pasteName(type) {
+    var d = new Date();
+    var ext = String(type || 'image/png').split('/')[1] || 'png';
+    if (ext === 'jpeg') ext = 'jpg';
+    return '截图-' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '-' +
+      pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds()) + '.' + ext;
+  }
+  input.addEventListener('paste', function (e) {
+    var data = e.clipboardData;
+    if (!data) return;
+    var files = [];
+    Array.prototype.slice.call(data.items || []).forEach(function (it) {
+      if (it.kind !== 'file' || !/^image\//.test(it.type)) return;
+      var f = it.getAsFile();
+      if (!f) return;
+      // 剪贴板里的图没有像样的文件名，起一个
+      files.push(new File([f], pasteName(f.type), { type: f.type || 'image/png' }));
+    });
+    if (!files.length) return;
+    e.preventDefault();
+    sendFiles(files);
+  });
+
+  // 拖文件进来也能传
+  var dragDepth = 0;
+  function hasFiles(e) {
+    var t = e.dataTransfer;
+    return Boolean(t) && Array.prototype.indexOf.call(t.types || [], 'Files') >= 0;
+  }
+  window.addEventListener('dragenter', function (e) {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth++;
+    document.body.classList.add('dropping');
+  });
+  window.addEventListener('dragover', function (e) {
+    if (hasFiles(e)) e.preventDefault();
+  });
+  window.addEventListener('dragleave', function () {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) document.body.classList.remove('dropping');
+  });
+  window.addEventListener('drop', function (e) {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    document.body.classList.remove('dropping');
+    sendFiles(Array.prototype.slice.call(e.dataTransfer.files || []));
   });
 
   form.addEventListener('submit', function (e) {

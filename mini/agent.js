@@ -13,7 +13,7 @@ const KEEP_ROUNDS = Number(process.env.MINI_KEEP_ROUNDS) || 8; // 上下文里�
 const COMPACT_TOKENS = Number(process.env.MINI_COMPACT_TOKENS) || 24000; // 超过就压缩
 const TOOL_OUTPUT_LIMIT = 2000; // 工具输出超过这么多字符就落盘，上下文只留路径和开头
 // 只读工具之间没有依赖，同一个回合里可以并行执行
-const READONLY_TOOLS = new Set(['read_file', 'read_doc', 'notebook_list', 'notebook_read', 'memory_read']);
+const READONLY_TOOLS = new Set(['read_file', 'read_doc', 'read_image', 'notebook_list', 'notebook_read', 'memory_read']);
 
 const SUMMARIZER =
   '你在压缩一段终端 agent 的对话记录。输出一段不超过 400 字的摘要，保留：用户的目标和约束、已经做了什么、关键决定和原因、产物的文件路径、还没做完的事。丢掉命令输出的细节、重复的尝试和客套话。只输出摘要正文，不要标题和解释。';
@@ -48,6 +48,8 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '- shell：执行一条 PowerShell 命令。',
     '- read_file / write_file：读写任意文本文件。',
     '- read_doc：把 Word / Excel / PowerPoint / PDF / html / zip 读成文本，用户丢过来的这类文件用它读，不要自己现写解析脚本。中文 PDF 常是 CID 编码读不出，遇到就照实说明并建议另存成 docx。',
+    '- read_image：看图片（截图、照片、图表、界面）。它能自己回答关于图的问题，想省事就带一个 question。',
+    '- 用户消息里的 [文件] 名字 / [图片] 名字 是他刚传进来的附件，就在当天目录里：文档用 read_doc，图片用 read_image。看到这类标记先读，不要猜内容。',
     '- notebook_list / notebook_read / notebook_write / notebook_append：读写记事本文件夹。',
     '- memory_read / memory_write：读写长期记忆（索引 MEMORY.md 和 topics/ 下的主题文件）。',
     '- finish：宣布目标完成，并带上值得长期记住的事实。',
@@ -113,7 +115,7 @@ export class Agent extends EventEmitter {
     this.notebookDir = notebookDir;
     this.memoryDir = memoryDir;
     this.maxSteps = MAX_STEPS;
-    this.execute = createTools({ cwd, workspaceDir, notebookDir, memoryDir });
+    this.execute = createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir, config });
     this.session = new SessionStore(miniDir);
     this.day = dayString(new Date());
     this.workDir = path.join(workspaceDir, this.day);

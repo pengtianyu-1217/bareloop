@@ -510,7 +510,7 @@ export async function extractDocument(file, { tmpDir } = {}) {
   const buf = await fs.readFile(file);
   const dir = tmpDir || path.dirname(file);
 
-  if (IMAGE_EXT.has(ext)) throw new Error('这是图片，读图能力还没接进来，read_doc 只处理文字类文档');
+  if (IMAGE_EXT.has(ext)) throw new Error('这是图片，用 read_image 看，read_doc 只处理文字类文档');
   if (ext === '.docx' || ext === '.docm') return { kind: 'docx', text: docxToText(buf) };
   if (ext === '.xlsx' || ext === '.xlsm') return { kind: 'xlsx', text: xlsxToText(buf) };
   if (ext === '.pptx') return { kind: 'pptx', text: pptxToText(buf) };

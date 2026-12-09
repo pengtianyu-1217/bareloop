@@ -111,6 +111,66 @@ export function parseResults(html, host) {
   return items;
 }
 
+const PAGE_TIMEOUT = 10000;
+const PAGE_MAX_BYTES = 3 << 20; // 超过 3MB 的部分不解析，网页正文用不着
+
+/** 从 content-type 或页面头部的 meta 里找编码；找不到按 utf-8。 */
+function charsetOf(contentType, head) {
+  const fromHeader = /charset=([\w-]+)/i.exec(String(contentType || ''));
+  if (fromHeader) return fromHeader[1].toLowerCase();
+  const sniff = String(head.subarray(0, 4096).toString('latin1'));
+  const fromMeta = /<meta[^>]+charset=["']?([\w-]+)/i.exec(sniff) || /charset=([\w-]+)/i.exec(sniff);
+  return fromMeta ? fromMeta[1].toLowerCase() : 'utf-8';
+}
+
+/** HTML 转纯文本：去掉脚本样式和注释，块级标签换行，压掉多余空白。 */
+function htmlToText(html) {
+  let s = String(html);
+  s = s.replace(/<!--[\s\S]*?-->/g, ' ');
+  s = s.replace(/<(script|style|noscript|svg|template)[\s\S]*?<\/\1>/gi, ' ');
+  s = s.replace(/<br\s*\/?>/gi, '\n');
+  s = s.replace(/<\/(p|div|section|article|li|tr|h[1-6]|blockquote|pre)>/gi, '\n');
+  s = s.replace(/<[^>]+>/g, ' ');
+  s = decode(s).replace(/[ \t\u00a0]+/g, ' ');
+  return s.replace(/\n\s*\n+/g, '\n\n').trim();
+}
+
+/**
+ * 取一个已知网址的正文。编码按 content-type / meta 判断（GBK 页面也不会变乱码），
+ * HTML 转成纯文本，最多返回 max 个字符。抓网页走这里，别用 PowerShell 的 Invoke-WebRequest。
+ */
+export async function fetchPage(url, { signal, max = 6000 } = {}) {
+  const timeout = AbortSignal.timeout(PAGE_TIMEOUT);
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': UA,
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.7',
+      Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
+    },
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    redirect: 'follow',
+  });
+  if (!res.ok) {
+    const err = new Error('HTTP ' + res.status);
+    err.status = res.status;
+    throw err;
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  const slice = buf.subarray(0, PAGE_MAX_BYTES);
+  const charset = charsetOf(res.headers.get('content-type'), slice);
+  let body;
+  try {
+    body = new TextDecoder(charset).decode(slice);
+  } catch {
+    body = new TextDecoder('utf-8').decode(slice); // 这个编码 Node 不认，按 utf-8 硬解
+  }
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(body);
+  const title = titleMatch ? decode(titleMatch[1]).replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+  const text = htmlToText(body);
+  const capped = text.length > max ? text.slice(0, max) + '\n…（正文共 ' + text.length + ' 字，已截断）' : text;
+  return { text: capped, title, bytes: Math.round(buf.length / 1024), chars: text.length, url: res.url, charset };
+}
+
 // ── 并发闸门：同一时刻最多 MAX_CONCURRENT 个请求打到 Bing ──
 let active = 0;
 const waiting = [];

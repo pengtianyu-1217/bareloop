@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { extractDocument } from './docs.js';
 import { describeImage } from './vision.js';
-import { search } from './web.js';
+import { fetchPage, search } from './web.js';
 import { INDEX_NAME, overLimit } from './memory.js';
 
 const MAX_TEXT = 12_000; // 交给模型的最大字符数
@@ -28,6 +28,20 @@ const PS_PREFIX =
 const str = (description) => ({ type: 'string', description });
 
 const SOURCE_KEEP = 200; // 来源库最多留这么多条，超了丢最旧的
+const SEARCH_LIMIT = 6; // 一轮目标里最多搜几次，超了必须换数据源
+const SEARCH_MISS_LIMIT = 2; // 连续几次没拿到东西就熔断，逼着换路
+const searchLedger = new Map(); // runId → { calls, misses, queries }
+
+function ledgerFor(runId) {
+  const key = String(runId ?? 'default');
+  let gate = searchLedger.get(key);
+  if (!gate) {
+    gate = { calls: 0, misses: 0, queries: new Set() };
+    searchLedger.set(key, gate);
+    while (searchLedger.size > 50) searchLedger.delete(searchLedger.keys().next().value); // 老 run 的账本清掉
+  }
+  return gate;
+}
 const CARD_LIMIT = 900; // 索引卡硬顶：一次搜索进上下文最多这么多字
 
 function sourceFile(base) {
@@ -99,9 +113,11 @@ function hostOf(url) {
 
 /** 索引卡：每条一行，编号稳定；正文留在磁盘上等 source_read 取。 */
 function buildCard({ query, rows, host }) {
+  const inventory = /排名|榜单|盘点|对比|都有哪些|全列表|top\s*\d+|best\s+/i.test(query);
   const head =
     '「' + cutText(query, 40) + '」' + rows.length + ' 条（' + (host === '缓存' ? '缓存' : host.replace('https://', '')) +
-    '）编号稳定，细节用 source_read';
+    '）编号稳定，细节用 source_read' +
+    (inventory ? '\n⚠ 这类盘点/排名结果只是抽样，不是完整清单：要全就去结构化来源（HF/魔搭/GitHub/官方站）' : '');
   const cells = rows.map((row) => ({
     id: row.id,
     title: cutText(row.title, 24),
@@ -142,7 +158,8 @@ export const toolDefinitions = [
     type: 'function',
     function: {
       name: 'shell',
-      description: '在本机 PowerShell 5.1 里执行一条命令，返回退出码和输出。当前目录是工作区里当天的目录。命令自动执行，不需要用户确认。',
+      description:
+        '在本机 PowerShell 5.1 里执行一条命令，返回退出码和输出。当前目录是工作区里当天的目录。命令自动执行，不需要用户确认。抓网页正文用 fetch_url，不要用 Invoke-WebRequest——PowerShell 5.1 会按错编码解码，中文全变乱码。',
       parameters: {
         type: 'object',
         properties: {
@@ -234,6 +251,22 @@ export const toolDefinitions = [
           },
         },
         required: ['ids'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'fetch_url',
+      description:
+        '直接取一个已知网址的正文：自动识别 UTF-8/GBK，HTML 转成纯文本，默认最多 6000 字。已经知道该看哪个站点（官方文档、GitHub、榜单页）时用它，比搜索准，也不会乱码。取回来的页面会进来源库，同样用 sN 编号引用。',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: str('完整网址，要 http:// 或 https:// 开头。'),
+          max_chars: { type: 'integer', description: '可选，要多少字正文，默认 6000，上限 6000。' },
+        },
+        required: ['url'],
       },
     },
   },
@@ -436,7 +469,7 @@ function inside(dir, name) {
 }
 
 export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir, config }) {
-  return async function execute(name, args, { signal, workDir } = {}) {
+  return async function execute(name, args, { signal, workDir, runId } = {}) {
     const base = workDir || workspaceDir; // 相对路径的基准：工作区里当天的目录
     // 相对路径依次在当天目录、工作区、启动目录里找（read_file 和 read_doc 共用）
     const resolveRead = async (raw) => {
@@ -531,8 +564,33 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         const q = String(args.query ?? '').trim();
         if (!q) return { ok: false, text: '搜索词是空的，未搜索。', brief: '空查询', meta: '未执行' };
         if (signal?.aborted) return { ok: false, text: '已中断，没有搜。', brief: q.slice(0, 60), meta: '中断' };
+        // 一轮里的搜索预算：重复的查询不另算钱，但连续没结果或者次数用光就要停手
+        const gate = ledgerFor(runId);
+        const key = q.toLowerCase().replace(/\s+/g, ' ');
+        const repeat = gate.queries.has(key);
+        if (!repeat && gate.calls >= SEARCH_LIMIT) {
+          return {
+            ok: false,
+            text:
+              '这一轮已经搜了 ' + gate.calls + ' 次，先别继续搜：知道站点就用 fetch_url 直取，榜单/排名/清单类去找结构化来源（HuggingFace、魔搭、GitHub、官方站）。真要再搜，先说明前面几次为什么没拿到。',
+            brief: q.slice(0, 60),
+            meta: '超出预算',
+          };
+        }
+        if (!repeat && gate.misses >= SEARCH_MISS_LIMIT) {
+          return {
+            ok: false,
+            text:
+              '连续 ' + gate.misses + ' 次没有可用结果，搜索这条路先停：换英文关键词、换数据源（fetch_url 或官方接口），或者直接说明没找到。',
+            brief: q.slice(0, 60),
+            meta: '已熔断',
+          };
+        }
+        if (!repeat) gate.calls++;
+        gate.queries.add(key);
         try {
           const { items, host, cached } = await search(q, { count: args.count, signal });
+          gate.misses = 0;
           const store = await readSources(base);
           const rows = items.map((item) => {
             const { id } = addSource(store, item, q);
@@ -546,7 +604,43 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
             meta: rows.length + ' 条 · ' + (cached ? '缓存' : host.replace('https://', '')),
           };
         } catch (err) {
+          gate.misses++;
           return { ok: false, text: '搜索失败：' + err.message, brief: q.slice(0, 60), meta: '失败' };
+        }
+      }
+
+      case 'fetch_url': {
+        const raw = String(args.url ?? '').trim();
+        if (!/^https?:\/\//i.test(raw)) {
+          return { ok: false, text: '只认 http:// 或 https:// 开头的完整网址：' + (raw || '（空）'), brief: raw.slice(0, 60), meta: '网址无效' };
+        }
+        if (signal?.aborted) return { ok: false, text: '已中断，没有取。', brief: raw.slice(0, 60), meta: '中断' };
+        const max = Math.min(Math.max(Math.trunc(Number(args.max_chars)) || 6000, 500), 6000);
+        try {
+          const page = await fetchPage(raw, { signal, max });
+          const body = String(page.text || '').trim();
+          if (!body) return { ok: true, text: '（这个页面没有可读的正文，可能是脚本渲染的）', brief: raw.slice(0, 60), meta: '空页面' };
+          // 直取的页面也进来源库，引用时和搜索结果一样用 sN
+          const store = await readSources(base);
+          const { id } = addSource(
+            store,
+            {
+              title: page.title || raw.replace(/^https?:\/\//, '').slice(0, 80),
+              url: page.url || raw,
+              snippet: body.slice(0, 400),
+              date: '',
+            },
+            raw
+          );
+          await writeSources(base, store);
+          return {
+            ok: true,
+            text: id + ' │ ' + raw + '\n' + body,
+            brief: raw.replace(/^https?:\/\//, '').slice(0, 60),
+            meta: page.bytes + ' KB · ' + page.chars + ' 字',
+          };
+        } catch (err) {
+          return { ok: false, text: '取不到：' + err.message, brief: raw.slice(0, 60), meta: '失败' };
         }
       }
 

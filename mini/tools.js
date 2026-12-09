@@ -609,13 +609,11 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
       if (await exists(inLaunch)) return inLaunch;
       return inDay;
     };
-    // 按 offset/length 取一段。没给参数时：read_file 照旧整份（超长交给 clip），read_doc 一律分段，好接着读。
-    const paged = (text, args, always) => {
+    // 按 offset/length 取一段；默认一段 DOC_PAGE 字符，给结尾的分段提示留余量，别撞上 agent 的 12000 落盘线。
+    const paged = (text, args) => {
       const total = text.length;
-      const has = always || args.offset != null || args.length != null;
-      if (!has) return { body: clip(text), meta: total + ' 字符' };
       const from = Math.min(Math.max(Math.trunc(Number(args.offset)) || 0, 0), Math.max(0, total - 1));
-      const size = Math.min(Math.max(Math.trunc(Number(args.length)) || (always ? DOC_PAGE : MAX_TEXT), 500), 40000);
+      const size = Math.min(Math.max(Math.trunc(Number(args.length)) || DOC_PAGE, 500), 40000);
       const to = Math.min(from + size, total);
       const tail =
         to < total
@@ -660,7 +658,7 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         try {
           const text = await fs.readFile(file, 'utf8');
           if (!text) return { ok: true, text: '（文件为空）', meta: '0 字符' };
-          const page = paged(text, args, true);
+          const page = paged(text, args);
           return { ok: true, text: page.body, meta: page.meta };
         } catch (err) {
           return { ok: false, text: '读取失败：' + err.message, meta: '失败' };
@@ -676,7 +674,7 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           const { kind, text } = await extractDocument(file, { tmpDir: os.tmpdir() });
           const body = String(text ?? '').trim();
           if (!body) return { ok: true, text: '（这个文件里没有可读的文字）', meta: kind + ' · 0 字符' };
-          const page = paged(body, args, true);
+          const page = paged(body, args);
           return { ok: true, text: page.body, meta: kind + ' · ' + page.meta };
         } catch (err) {
           const why = err.code === 'ENOENT' ? '找不到文件：' + raw + '（已按当天目录、工作区、启动目录找过）' : err.message;

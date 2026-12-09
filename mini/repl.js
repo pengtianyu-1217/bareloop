@@ -109,6 +109,7 @@ export async function startRepl({ input = process.stdin, output = process.stdout
     }
     write('\n' + chalk.green('  ✔ 完成') + '\n');
     renderer.reset(); renderer.push(summary + '\n'); renderer.flush();
+    if (limited) write(chalk.yellow('    已到步数上限（' + agent.maxSteps + '），这只是它交出的阶段结果\n'));
     if (memory && memory.added) write(chalk.dim('    记忆 +' + memory.added + ' 条\n'));
     else if (memory && memory.error) write(chalk.yellow('    记忆没写进去：' + memory.error + '\n'));
     write('\n');

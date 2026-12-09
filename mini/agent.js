@@ -21,6 +21,9 @@ const TOOL_BUDGET = { web_search: 1200, source_read: 5000, fetch_url: 6500, grep
 const RISKY_TOOLS = new Set(['shell', 'write_file', 'notebook_write', 'notebook_append', 'memory_write']);
 const APPROVAL_TIMEOUT = Number(process.env.MINI_APPROVAL_TIMEOUT) || 10 * 60 * 1000; // 等这么久没人点就当拒绝
 const ELIDE_KEEP = 2; // 轮内回收时最近几条工具输出留原文
+// 到步数上限的收尾那一轮只留 finish：工具定义还在，模型不会把调用当正文吐出来，
+// 又只够得着收尾这一个动作。给 tool_choice:'none' 不行——网关会把 tools 整段剥掉（实测 prompt 少 2500 token）。
+const CLOSING_TOOLS = toolDefinitions.filter((d) => d.function?.name === 'finish');
 
 /** 一次请求的花费；单价按 元/百万 token。 */
 function costOf(u, price) {
@@ -40,7 +43,9 @@ function sessionDirName(id) {
   return p(at.getHours()) + '-' + p(at.getMinutes()) + '-' + p(at.getSeconds()) + '-' + p(at.getMilliseconds(), 3);
 }
 
-function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, summary, now, approval }) {
+// 这里只放一轮里不会变的内容：system prompt 是前缀的第一条消息，改一个字，
+// 服务端已经算好的 KV 缓存就整段作废（实测每轮首步的缓存命中会因为一行时间从 97% 掉到 0）。
+function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, summary }) {
   const lines = [
     '你是 mini agent：一个模型 + 一个循环 + 几个工具，运行在用户的终端里。',
     '',
@@ -50,10 +55,7 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '- 启动目录：' + cwd + '（会话文件、记忆和记事本文件夹都在这里）',
     '- 工作区：' + workspaceDir + '，按日期分目录，日期下面再按会话分目录',
     '- 当天目录：' + workDir + '（本会话专用，shell 的当前目录；相对路径的写入都落在这里）',
-    '- 当前时间：' + now,
-    approval === 'confirm'
-      ? '- 当前是「需要确认」档位：shell、write_file、notebook_write、notebook_append、memory_write 会先等用户点「允许」才执行，只读工具不用等。用户拒绝时不要原样重试，换个不需要批准的办法，或者直接说明卡在哪；拒绝不是出错。'
-      : '- 命令会自动执行，不需要用户确认，也不要为"可能有风险"停下来。',
+    '- 会改磁盘或跑命令的工具（shell、write_file、notebook_write、notebook_append、memory_write）可能先等你点「允许」才执行，只读工具不用等。没被批准时不要原样重试，换个不需要批准的办法，或者直接说明卡在哪；拒绝不是出错。',
     '',
     '## 工具',
     '- shell：执行一条 PowerShell 命令。',
@@ -162,7 +164,6 @@ export class Agent extends EventEmitter {
     this.day = dayString(new Date());
     this.workDir = path.join(workspaceDir, this.day);
     this.memoryIndex = '';
-    this.runStartedAt = new Date().toString();
     this.pending = new Map(); // 等用户点允许的工具调用：callId → { id, name, args, resolve }
     this.approvalMode = readApproval(miniDir);
   }
@@ -170,7 +171,6 @@ export class Agent extends EventEmitter {
   /** 算出当天的工作目录，并重新读一遍记忆索引。 */
   async prepare() {
     this.day = dayString(new Date());
-    this.runStartedAt = new Date().toString(); // 一轮内固定，避免每步都改 system prompt
     this.workDir = path.join(this.workspaceDir, this.day, sessionDirName(this.session.id));
     this.memoryIndex = await readIndex(this.memoryDir);
     await fs.mkdir(this.workDir, { recursive: true }).catch(() => {});
@@ -197,8 +197,6 @@ export class Agent extends EventEmitter {
       workDir: this.workDir,
       memoryIndex: this.memoryIndex,
       summary,
-      now: this.runStartedAt,
-      approval: this.approvalMode,
     });
   }
 
@@ -505,19 +503,22 @@ export class Agent extends EventEmitter {
     await this.session.append({ type: 'user', content: text });
 
     try {
-      for (let step = 0; step < this.maxSteps; step++) {
+      // 多一轮：最后一步只留 finish，让它把做到哪、卡在哪交代清楚，别撞了上限就白跑
+      for (let n = 0; n <= this.maxSteps; n++) {
+        const closing = n === this.maxSteps;
+        if (closing) this.emit('notice', '已到步数上限（' + this.maxSteps + '），这一轮只让它收尾');
         const messages = await this.context({ signal });
         this.emit('thinking');
-        const step = await streamChat({
+        const out = await streamChat({
           config: this.config,
           messages,
-          tools: toolDefinitions,
+          tools: closing ? CLOSING_TOOLS : toolDefinitions,
           signal,
           onDelta: (d) => this.emit('delta', d),
           onRetry: (info) =>
             this.emit('notice', '接口没通（' + info.reason + '），' + (info.delay / 1000).toFixed(1) + ' 秒后重试第 ' + info.attempt + ' 次'),
         });
-        const full = step.message;
+        const full = out.message;
         // 思考内容单独存一份：只给界面看，不进上下文，免得又被传回接口
         const reasoning = String(full.reasoning || '');
         const message = { role: 'assistant', content: full.content ?? '' };
@@ -526,8 +527,8 @@ export class Agent extends EventEmitter {
           type: 'assistant',
           message,
           model: this.config.model,
-          usage: step.usage || undefined,
-          timing: step.timing,
+          usage: out.usage || undefined,
+          timing: out.timing,
           ...(reasoning ? { reasoning } : {}),
         });
         const calls = message.tool_calls || [];
@@ -535,7 +536,12 @@ export class Agent extends EventEmitter {
         this.emit('usage', this.usage());
 
         if (calls.length === 0) {
-          this.emit('end', { done: false });
+          this.emit('end', { done: false, limited: closing });
+          return;
+        }
+        // 收尾轮只给了 finish；万一模型报了别的名字，一律不执行
+        if (closing && !calls.every((c) => c.function?.name === 'finish')) {
+          this.emit('end', { done: false, limited: true });
           return;
         }
 
@@ -613,7 +619,7 @@ export class Agent extends EventEmitter {
           const memoryResult = await appendEntries(this.memoryDir, memory);
           if (memoryResult.added) this.memoryIndex = await readIndex(this.memoryDir);
           await this.session.append({ type: 'goal_done', summary });
-          this.emit('end', { done: true, summary, memory: memoryResult });
+          this.emit('end', { done: true, summary, memory: memoryResult, limited: closing });
           return;
         }
         if (signal?.aborted) {
@@ -621,7 +627,6 @@ export class Agent extends EventEmitter {
           return;
         }
       }
-      this.emit('end', { done: false, limited: true });
     } catch (err) {
       if (err?.name === 'AbortError' || signal?.aborted) this.emit('aborted');
       else this.emit('error', err);

@@ -155,11 +155,11 @@ export const toolDefinitions = [
     function: {
       name: 'shell',
       description:
-        '在本机 PowerShell 5.1 里执行一条命令，返回退出码和输出。当前目录是工作区里当天的目录。抓网页正文用 fetch_url，不要用 Invoke-WebRequest——PowerShell 5.1 会按错编码解码，中文全变乱码。',
+        '在本机 PowerShell 5.1 里执行命令，返回退出码和输出。当前目录是工作区里当天的目录。几条互不依赖的命令可以并列成多个 shell 调用一起给，它们会在同一步里依次跑完，不用一步一条。改文件用 edit_file，不要用 Add-Content / Set-Content。抓网页正文用 fetch_url，不要用 Invoke-WebRequest——PowerShell 5.1 会按错编码解码，中文全变乱码。',
       parameters: {
         type: 'object',
         properties: {
-          command: str('要执行的 PowerShell 命令。多行脚本写成文件再执行。'),
+          command: str('要执行的 PowerShell 命令；几条不相关的命令用 ; 串起来。多行脚本写成文件再执行。'),
           timeout_ms: { type: 'integer', description: '可选，超时毫秒数，默认 180000，上限 900000。' },
         },
         required: ['command'],

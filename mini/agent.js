@@ -6,16 +6,19 @@ import { streamChat } from './llm.js';
 import { toolDefinitions, createTools } from './tools.js';
 import { SessionStore, buildMessages, repair, estimateTokens } from './session.js';
 import { readIndex, appendEntries } from './memory.js';
-import { saveModel, modelInfo, readPricing } from './config.js';
+import { saveModel, modelInfo, readPricing, readApproval, saveApproval } from './config.js';
 
 const MAX_STEPS = Number(process.env.MINI_MAX_STEPS) || 50;
 export const KEEP_ROUNDS = Number(process.env.MINI_KEEP_ROUNDS) || 8; // 上下文里保留最近几轮原文
 export const COMPACT_TOKENS = Number(process.env.MINI_COMPACT_TOKENS) || 24000; // 超过就压缩
 const TOOL_OUTPUT_LIMIT = 12000; // 工具输出超过这么多字符就落盘，上下文只留路径和开头（与 read_file / read_doc 单次上限对齐）
 // 只读工具之间没有依赖，同一个回合里可以并行执行
-const READONLY_TOOLS = new Set(['read_file', 'read_doc', 'read_image', 'web_search', 'source_read', 'fetch_url', 'notebook_list', 'notebook_read', 'memory_read']);
+const READONLY_TOOLS = new Set(['read_file', 'read_doc', 'read_image', 'grep', 'glob', 'web_search', 'source_read', 'fetch_url', 'notebook_list', 'notebook_read', 'memory_read']);
 // 每个工具进上下文的字数硬顶。搜索结果天生就该短，不能指望 12000 的总阈值兜底
-const TOOL_BUDGET = { web_search: 1200, source_read: 5000, fetch_url: 6500 };
+const TOOL_BUDGET = { web_search: 1200, source_read: 5000, fetch_url: 6500, grep: 9000, glob: 4000 };
+// 「需要确认」档位下要停下来问的工具：会改磁盘或者跑命令的，读的一律不问
+const RISKY_TOOLS = new Set(['shell', 'write_file', 'notebook_write', 'notebook_append', 'memory_write']);
+const APPROVAL_TIMEOUT = Number(process.env.MINI_APPROVAL_TIMEOUT) || 10 * 60 * 1000; // 等这么久没人点就当拒绝
 const ELIDE_KEEP = 2; // 轮内回收时最近几条工具输出留原文
 
 /** 一次请求的花费；单价按 元/百万 token。 */
@@ -40,7 +43,7 @@ function sessionDirName(id) {
   return p(at.getHours()) + '-' + p(at.getMinutes()) + '-' + p(at.getSeconds()) + '-' + p(at.getMilliseconds(), 3);
 }
 
-function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, summary, now }) {
+function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, summary, now, approval }) {
   const lines = [
     '你是 mini agent：一个模型 + 一个循环 + 几个工具，运行在用户的终端里。',
     '',
@@ -51,7 +54,9 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '- 工作区：' + workspaceDir + '，按日期分目录，日期下面再按会话分目录',
     '- 当天目录：' + workDir + '（本会话专用，shell 的当前目录；相对路径的写入都落在这里）',
     '- 当前时间：' + now,
-    '- 命令会自动执行，不需要用户确认，也不要为"可能有风险"停下来。',
+    approval === 'confirm'
+      ? '- 当前是「需要确认」档位：shell、write_file、notebook_write、notebook_append、memory_write 会先等用户点「允许」才执行，只读工具不用等。用户拒绝时不要原样重试，换个不需要批准的办法，或者直接说明卡在哪；拒绝不是出错。'
+      : '- 命令会自动执行，不需要用户确认，也不要为"可能有风险"停下来。',
     '',
     '## 工具',
     '- shell：执行一条 PowerShell 命令。',
@@ -161,6 +166,8 @@ export class Agent extends EventEmitter {
     this.workDir = path.join(workspaceDir, this.day);
     this.memoryIndex = '';
     this.runStartedAt = new Date().toString();
+    this.pending = new Map(); // 等用户点允许的工具调用：callId → { id, name, args, resolve }
+    this.approvalMode = readApproval(miniDir);
   }
 
   /** 算出当天的工作目录，并重新读一遍记忆索引。 */
@@ -194,6 +201,7 @@ export class Agent extends EventEmitter {
       memoryIndex: this.memoryIndex,
       summary,
       now: this.runStartedAt,
+      approval: this.approvalMode,
     });
   }
 
@@ -301,6 +309,52 @@ export class Agent extends EventEmitter {
     saveModel(this.session.miniDir, name);
     await this.session.append({ type: 'model', model: name });
     return { ok: true, model: name };
+  }
+
+  // ── 审批 ────────────────────────────────────────────────────
+
+  /** 换审批档位：auto 直接跑，confirm 时 shell 和写文件要用户点允许。 */
+  setApproval(mode) {
+    const r = saveApproval(this.session.miniDir, mode);
+    if (r.ok) {
+      this.approvalMode = r.mode;
+      this.emit('approval-mode', r.mode);
+    }
+    return r;
+  }
+
+  /** 还在等用户点允许的调用；界面重连后靠它画回来。 */
+  pendingApprovals() {
+    return [...this.pending.values()].map(({ id, name, args }) => ({ id, name, args }));
+  }
+
+  answerApproval(id, ok) {
+    const item = this.pending.get(String(id));
+    if (!item) return { ok: false, reason: '没有这条待确认的调用' };
+    item.resolve(Boolean(ok));
+    return { ok: true };
+  }
+
+  /** 让用户决定这次调用跑不跑。中断和超时都按拒绝处理，不替用户做主。 */
+  askApproval({ id, name, args }, signal) {
+    return new Promise((resolve) => {
+      const key = String(id);
+      const done = (ok) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        this.pending.delete(key);
+        resolve(ok);
+      };
+      const onAbort = () => done(false);
+      const timer = setTimeout(() => {
+        this.emit('notice', '等审批超时，这次 ' + name + ' 按拒绝处理');
+        done(false);
+      }, APPROVAL_TIMEOUT);
+      if (signal?.aborted) return done(false);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.pending.set(key, { id: key, name, args, resolve: done });
+      this.emit('approve', { id: key, name, args });
+    });
   }
 
   /** 删会话；删的正好是当前会话时顺手开一个新的，别让界面指向已经不存在的文件。 */
@@ -520,10 +574,24 @@ export class Agent extends EventEmitter {
           } else if (signal?.aborted) {
             result = { ok: false, text: '（用户已中断，未执行）', brief: name, meta: '未执行' };
           } else {
-            try {
-              result = await this.execute(name, args, { signal, workDir: this.workDir, runId });
-            } catch (err) {
-              result = { ok: false, text: '工具执行出错：' + err.message, brief: name, meta: '异常' };
+            // 「需要确认」档位：会改磁盘或者跑命令的调用先等用户点允许，只读工具直接放行
+            const needs = this.approvalMode === 'confirm' && RISKY_TOOLS.has(name);
+            const allowed = needs ? await this.askApproval({ id: call.id, name, args }, signal) : true;
+            if (!allowed) {
+              result = {
+                ok: false,
+                text: signal?.aborted
+                  ? '（用户已中断，这次 ' + name + ' 没有执行）'
+                  : '用户没有允许这次 ' + name + '，它没有执行。换个不需要批准的做法；如果这一步确实必须做，就在 finish 的 summary 里说明卡在哪。',
+                brief: name,
+                meta: '未批准',
+              };
+            } else {
+              try {
+                result = await this.execute(name, args, { signal, workDir: this.workDir, runId });
+              } catch (err) {
+                result = { ok: false, text: '工具执行出错：' + err.message, brief: name, meta: '异常' };
+              }
             }
           }
           this.emit('tool_result', { name, result });

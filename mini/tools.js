@@ -159,7 +159,7 @@ export const toolDefinitions = [
     function: {
       name: 'shell',
       description:
-        '在本机 PowerShell 5.1 里执行一条命令，返回退出码和输出。当前目录是工作区里当天的目录。命令自动执行，不需要用户确认。抓网页正文用 fetch_url，不要用 Invoke-WebRequest——PowerShell 5.1 会按错编码解码，中文全变乱码。',
+        '在本机 PowerShell 5.1 里执行一条命令，返回退出码和输出。当前目录是工作区里当天的目录。抓网页正文用 fetch_url，不要用 Invoke-WebRequest——PowerShell 5.1 会按错编码解码，中文全变乱码。',
       parameters: {
         type: 'object',
         properties: {
@@ -183,6 +183,43 @@ export const toolDefinitions = [
           length: { type: 'integer', description: '可选，这一段的字符数，默认 12000，最少 500。' },
         },
         required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'grep',
+      description:
+        '在目录里按正则找文本，返回 文件:行号: 内容。默认跳过隐藏文件、node_modules/.git/dist 这类目录和二进制文件。找代码、找配置、找报错原文用它——比 shell 里 Select-String 稳（没有编码问题），也比把整个文件读进来省上下文。',
+      parameters: {
+        type: 'object',
+        properties: {
+          pattern: str('要找的内容，按正则解释；不确定是不是正则就写普通字符串，写坏了会当字面量找。'),
+          path: str('可选，从哪个目录开始找，默认当天目录。相对路径依次在当天目录、工作区、启动目录里找。'),
+          glob: str('可选，只看文件名匹配的文件，如 *.js 或 src/**/*.ts。'),
+          ignore_case: { type: 'boolean', description: '可选，忽略大小写。' },
+          context: { type: 'integer', description: '可选，每条命中前后各带几行上下文，0-3，默认 0。' },
+          limit: { type: 'integer', description: '可选，最多返回多少条命中，默认 80，上限 300。' },
+        },
+        required: ['pattern'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'glob',
+      description:
+        '按通配符列文件，支持 **、*、?，返回相对路径和大小，按修改时间从新到旧。先用它看清目录里有什么，再用 read_file 读具体的文件；不知道该翻哪个文件时，它比猜路径省事。',
+      parameters: {
+        type: 'object',
+        properties: {
+          pattern: str('文件名的通配符，如 **/*.js、src/**/*.ts、*.md。'),
+          path: str('可选，从哪个目录开始列，默认当天目录。相对路径依次在当天目录、工作区、启动目录里找。'),
+          limit: { type: 'integer', description: '可选，最多列多少个，默认 200，上限 500。' },
+        },
+        required: ['pattern'],
       },
     },
   },
@@ -462,6 +499,104 @@ function runProcess(file, args, { cwd, timeoutMs, signal }) {
 const exists = (p) => fs.access(p).then(() => true, () => false);
 
 /** 只允许访问记事本文件夹内部。 */
+
+// ── 检索：grep / glob ─────────────────────────────────────────
+
+// 这些目录里翻文件没意义，只会拖慢速度并且把上下文塞满
+const WALK_SKIP_DIRS = new Set([
+  'node_modules', 'bower_components', 'dist', 'build', 'out', 'coverage', '.git', '.svn', '.hg',
+  '.next', '.nuxt', '.svelte-kit', '.parcel-cache', '.turbo', '.cache', '__pycache__',
+  '.pytest_cache', '.mypy_cache', '.ruff_cache', '.venv', 'venv', 'site-packages', 'target',
+  'vendor', '.gradle', '.idea', '.vs', 'obj', '.tox', '.terraform',
+]);
+const WALK_SKIP_EXT = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.pdf', '.zip', '.gz', '.tar', '.7z',
+  '.rar', '.exe', '.dll', '.so', '.dylib', '.node', '.class', '.jar', '.pyc', '.woff', '.woff2',
+  '.ttf', '.otf', '.mp3', '.mp4', '.mov', '.avi', '.mkv', '.wav', '.psd', '.docx', '.xlsx',
+  '.pptx', '.sqlite', '.db',
+]);
+const WALK_MAX_FILES = 20_000; // 再大就不是 grep 该干的事了
+const WALK_MAX_BYTES = 2 * 1024 * 1024; // 单文件超过 2MB 不读
+const GREP_LIMIT = 80; // 默认最多返回多少条命中
+const GLOB_LIMIT = 200;
+const GREP_LINE = 200; // 每条命中最多留多少字符
+
+/** 通配符转正则：双星号可以跨目录，单星号不跨目录，问号匹配单个字符；Windows 上不区分大小写。 */
+function globToRegExp(pattern) {
+  const p = String(pattern || '').replace(/\\/g, '/').trim();
+  let re = '';
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '*') {
+      if (p[i + 1] === '*') {
+        const slash = p[i + 2] === '/';
+        re += slash ? '(?:.*/)?' : '.*';
+        if (slash) i += 2;
+        else i += 1;
+      } else {
+        re += '[^/]*';
+      }
+    } else if (c === '?') {
+      re += '[^/]';
+    } else {
+      re += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp('^' + re + '$', 'i');
+}
+
+/** 递归列文件：跳过隐藏项、依赖和构建目录、二进制后缀、超大文件。 */
+async function walkFiles(root, { signal } = {}) {
+  const files = [];
+  const stack = [''];
+  let truncated = false;
+  while (stack.length) {
+    if (signal?.aborted) break;
+    const rel = stack.pop();
+    let entries;
+    try {
+      entries = await fs.readdir(path.join(root, rel), { withFileTypes: true });
+    } catch {
+      continue; // 没权限的目录直接跳过，不要因为一个目录让整次检索失败
+    }
+    for (const entry of entries) {
+      if (files.length >= WALK_MAX_FILES) {
+        truncated = true;
+        return { files, truncated };
+      }
+      if (entry.name.startsWith('.')) continue; // 隐藏文件/目录默认不看
+      const childRel = rel ? rel + '/' + entry.name : entry.name;
+      if (entry.isDirectory()) {
+        if (WALK_SKIP_DIRS.has(entry.name.toLowerCase())) continue;
+        stack.push(childRel);
+        continue;
+      }
+      if (!entry.isFile()) continue; // 符号链接和特殊文件都不跟
+      if (WALK_SKIP_EXT.has(path.extname(entry.name).toLowerCase())) continue;
+      const abs = path.join(root, childRel);
+      let stat;
+      try {
+        stat = await fs.stat(abs);
+      } catch {
+        continue;
+      }
+      if (stat.size > WALK_MAX_BYTES) continue;
+      files.push({ rel: childRel, abs, size: stat.size, mtime: stat.mtimeMs });
+    }
+  }
+  return { files, truncated };
+}
+
+function cutLine(text) {
+  return String(text).replace(/\t/g, '  ').replace(/\s+$/, '').slice(0, GREP_LINE);
+}
+
+function sizeOf(n) {
+  if (n < 1024) return n + 'B';
+  if (n < 1024 * 1024) return Math.round(n / 1024) + 'K';
+  return (n / 1048576).toFixed(1) + 'M';
+}
+
 function inside(dir, name) {
   const base = path.resolve(dir);
   const target = path.resolve(base, name);
@@ -810,6 +945,86 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         await fs.mkdir(path.dirname(file), { recursive: true });
         await fs.writeFile(file, content, 'utf8');
         return { ok: true, text: '已写入记忆 ' + name + '（' + content.length + ' 字符）。', brief: name, meta: content.length + ' 字符' };
+      }
+
+
+      case 'grep': {
+        const raw = String(args.pattern ?? '');
+        if (!raw.trim()) return { ok: false, text: 'pattern 为空，没搜。', brief: '空查询', meta: '未执行' };
+        const flags = args.ignore_case ? 'im' : 'm';
+        let re;
+        try {
+          re = new RegExp(raw, flags);
+        } catch {
+          re = new RegExp(raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags); // 写坏的正则当字面量找
+        }
+        const root = await resolveRead(String(args.path ?? '.'));
+        if (!(await exists(root))) return { ok: false, text: '目录不存在：' + root, brief: String(args.path ?? '.'), meta: '不存在' };
+        const only = args.glob ? globToRegExp(args.glob) : null;
+        const limit = Math.min(Math.max(Math.trunc(Number(args.limit)) || GREP_LIMIT, 1), 300);
+        const around = Math.min(Math.max(Math.trunc(Number(args.context)) || 0, 0), 3);
+        const hits = [];
+        let scanned = 0;
+        const { files } = await walkFiles(root, { signal });
+        for (const f of files) {
+          if (signal?.aborted || hits.length >= limit) break;
+          if (only && !only.test(f.rel)) continue;
+          let text;
+          try {
+            text = await fs.readFile(f.abs, 'utf8');
+          } catch {
+            continue;
+          }
+          if (!text || text.indexOf('\u0000') >= 0) continue; // 二进制跳过
+          scanned++;
+          const rows = text.split(/\r?\n/);
+          let nextEmit = 0; // 已经输出到第几行，避免相邻命中把上下文重复吐一遍
+          for (let i = 0; i < rows.length && hits.length < limit; i++) {
+            if (!re.test(rows[i])) continue;
+            const from = around ? Math.max(0, i - around) : i;
+            const start = Math.max(from, nextEmit);
+            if (start > i) continue; // 这一行已经作为上一段上下文输出过了
+            for (let j = start; j <= Math.min(rows.length - 1, i + around) && hits.length < limit; j++) {
+              hits.push(f.rel + ':' + (j + 1) + (j === i ? ': ' : '- ') + cutLine(rows[j]));
+              nextEmit = j + 1;
+            }
+          }
+        }
+        if (!hits.length) {
+          return {
+            ok: true,
+            text: root + '：没找到「' + raw + '」（扫了 ' + scanned + ' 个文件）。换个词，或者先用 glob 看有什么文件。',
+            brief: raw,
+            meta: '0 条',
+          };
+        }
+        const more = hits.length >= limit ? '\n…还有更多，缩小 path 或者加 glob 过滤' : '';
+        return {
+          ok: true,
+          text: root + '（扫了 ' + scanned + ' 个文件）：\n' + hits.join('\n') + more,
+          brief: raw,
+          meta: hits.length + ' 条',
+        };
+      }
+
+      case 'glob': {
+        const pattern = String(args.pattern ?? '').trim();
+        if (!pattern) return { ok: false, text: 'pattern 为空，没列。', brief: '空模式', meta: '未执行' };
+        const root = await resolveRead(String(args.path ?? '.'));
+        if (!(await exists(root))) return { ok: false, text: '目录不存在：' + root, brief: String(args.path ?? '.'), meta: '不存在' };
+        const re = globToRegExp(pattern);
+        const limit = Math.min(Math.max(Math.trunc(Number(args.limit)) || GLOB_LIMIT, 1), 500);
+        const { files, truncated } = await walkFiles(root, { signal });
+        const matched = files.filter((f) => re.test(f.rel)).sort((a, b) => b.mtime - a.mtime);
+        if (!matched.length) {
+          return { ok: true, text: root + '：没有匹配 ' + pattern + ' 的文件（看了 ' + files.length + ' 个）。', brief: pattern, meta: '0 个' };
+        }
+        const shown = matched.slice(0, limit);
+        const body = shown.map((f) => f.rel + '  ' + sizeOf(f.size)).join('\n');
+        const tail =
+          (matched.length > shown.length ? '\n…共 ' + matched.length + ' 个，只列了最近的 ' + shown.length + ' 个' : '') +
+          (truncated ? '\n（目录太大，只走到了前 ' + WALK_MAX_FILES + ' 个文件）' : '');
+        return { ok: true, text: root + '：\n' + body + tail, brief: pattern, meta: shown.length + ' 个' };
       }
 
       default:

@@ -96,6 +96,16 @@ agent.on('tool_result', ({ name, result }) =>
 );
 agent.on('notice', (message) => emit({ type: 'notice', message: String(message) }));
 agent.on('usage', (usage) => emit({ type: 'usage', run: runId(), usage }));
+agent.on('approve', (info) =>
+  emit({
+    type: 'approve',
+    run: runId(),
+    id: info.id,
+    name: info.name,
+    detail: String(info.args?.command ?? info.args?.path ?? info.args?.name ?? '').slice(0, 800),
+  })
+);
+agent.on('approval-mode', (mode) => emit({ type: 'approval-mode', mode }));
 agent.on('end', ({ done, summary, limited, memory }) =>
   emit({
     type: 'end',
@@ -127,6 +137,8 @@ async function state() {
     running: Boolean(current),
     queued: queue.length,
     usage: agent.usage(),
+    approval: agent.approvalMode,
+    pending: agent.pendingApprovals(),
   };
 }
 
@@ -348,6 +360,20 @@ const server = http.createServer(async (req, res) => {
       // 单价一改，界面上的花费马上按新价重算
       emit({ type: 'usage', usage });
       return json(res, { ok: true, model, price: saved.price, usage });
+    }
+
+    if (req.method === 'POST' && p === '/api/approval') {
+      const body = await readJson(req);
+      const r = agent.setApproval(String(body.mode || ''));
+      if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
+      return json(res, { ok: true, mode: r.mode, state: await state() });
+    }
+
+    if (req.method === 'POST' && p === '/api/approve') {
+      const body = await readJson(req);
+      const r = agent.answerApproval(String(body.id || ''), body.ok !== false);
+      if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
+      return json(res, { ok: true, pending: agent.pendingApprovals() });
     }
 
     if (req.method === 'POST' && p === '/api/upload') {

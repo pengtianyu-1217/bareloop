@@ -251,3 +251,31 @@ export function savePricing(miniDir, model, price) {
   return { ok: true, price: price == null ? null : normPrice(price) };
 }
 
+// ── 审批档位 ──────────────────────────────────────────────────
+
+const APPROVAL_MODES = new Set(['auto', 'confirm']);
+
+/** 审批档位：auto 直接跑，confirm 时 shell 和写文件要用户点允许。默认 confirm。 */
+export function readApproval(miniDir) {
+  const dir = miniDir || path.join(process.cwd(), '.mini');
+  try {
+    const mode = fs.readFileSync(path.join(dir, 'approval'), 'utf8').trim();
+    if (APPROVAL_MODES.has(mode)) return mode;
+  } catch {
+    /* 没设过就用默认 */
+  }
+  return 'confirm';
+}
+
+export function saveApproval(miniDir, mode) {
+  const dir = miniDir || path.join(process.cwd(), '.mini');
+  const m = String(mode || '').trim();
+  if (!APPROVAL_MODES.has(m)) return { ok: false, reason: '档位只能是 auto 或 confirm' };
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'approval'), m + '\n', 'utf8');
+  } catch (err) {
+    return { ok: false, reason: '写入失败：' + (err?.message || String(err)) };
+  }
+  return { ok: true, mode: m };
+}

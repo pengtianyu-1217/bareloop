@@ -222,6 +222,23 @@
   .stats .bar i { display: block; height: 100%; border-radius: 2px; background: var(--accent); transition: width .3s ease; }
   .stats .bar.warn i { background: var(--bad); }
 
+  /* 待确认的工具调用：压在输入框上方，允许/拒绝各一个按钮 */
+  .approve {
+    display: flex; align-items: center; gap: 10px; margin: 0 2px 8px; padding: 9px 11px;
+    background: var(--card); border: 1px solid var(--accent-line); border-radius: 10px;
+    font-family: var(--font-mono); font-size: 11.5px; color: var(--muted);
+  }
+  .approve .what { flex: 1; min-width: 0; }
+  .approve .what b { color: var(--ink); font-weight: 500; }
+  .approve code { display: block; margin-top: 3px; font-size: 11px; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .approve .act { display: flex; gap: 6px; flex: none; }
+  .approve button {
+    font: inherit; font-size: 11.5px; padding: 5px 10px; border-radius: 7px; cursor: pointer;
+    border: 1px solid var(--rule); background: var(--paper); color: var(--ink);
+  }
+  .approve button.yes { border-color: var(--accent-line); color: var(--accent); }
+  .approve button:hover { background: var(--wash-2); }
+
   .panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(360px, 88vw); background: var(--card); border-left: 1px solid var(--rule); z-index: 30; display: flex; flex-direction: column; box-shadow: var(--shadow-panel); }
   .panel-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 15px 16px 11px; border-bottom: 1px solid var(--rule-soft); }
   .panel-tools { display: flex; gap: 6px; }
@@ -259,11 +276,11 @@
   .panel-foot { flex: none; padding: 8px 12px; border-top: 1px solid var(--rule-soft); font-family: var(--font-mono); font-size: 10.5px; color: var(--soft); }
   .cfg-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 13px; overflow-y: auto; }
   .cfg-row { display: flex; flex-direction: column; gap: 5px; font-family: var(--font-mono); font-size: 11px; color: var(--soft); }
-  .cfg-row input {
+  .cfg-row input, .cfg-row select {
     font-family: var(--font-mono); font-size: 12.5px; color: var(--ink); background: var(--paper);
     border: 1px solid var(--rule); border-radius: 8px; padding: 8px 10px; outline: none; width: 100%;
   }
-  .cfg-row input:focus { border-color: var(--accent-line); }
+  .cfg-row input:focus, .cfg-row select:focus { border-color: var(--accent-line); }
   .cfg-save { align-self: flex-start; }
   .cfg-sep { border-top: 1px solid var(--rule-soft); margin: 3px 0; }
   .cfg-note { font-family: var(--font-mono); font-size: 10.5px; color: var(--soft); line-height: 1.5; }
@@ -357,6 +374,7 @@
 
 <div class="composer">
   <div class="wrap">
+    <div class="approve" id="approve" hidden></div>
     <div class="stats" id="stats" hidden></div>
     <form id="form">
       <div class="box">
@@ -410,6 +428,9 @@
       <label class="cfg-row"><span>输出</span><input id="cfg-out" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
     </div>
     <button id="cfg-price-save" class="ghost cfg-save" type="button">保存单价</button>
+    <div class="cfg-sep"></div>
+    <div class="cfg-note">审批 · 会跑命令或写文件的调用要不要先问一下（只读工具不问）</div>
+    <label class="cfg-row"><span>档位</span><select id="cfg-approval"><option value="confirm">需要确认</option><option value="auto">自动执行</option></select></label>
   </div>
 </aside>
 
@@ -456,7 +477,9 @@
   var whereEl = $('where');
   var panel = $('panel'), scrim = $('scrim'), sessionList = $('session-list');
   var sessionSearch = $('session-search'), sessionCount = $('session-count');
-  var statsEl = $('stats');
+  var statsEl = $('stats'), approveEl = $('approve');
+  var approvalMode = 'confirm';
+  var pendingApproval = null;
 
   var cur = null;
   var curThink = null;
@@ -742,6 +765,67 @@
   }
 
 
+  // ── 待确认的工具调用 ──────────────────────────────────────
+  function renderApprove(item) {
+    pendingApproval = item || null;
+    approveEl.innerHTML = '';
+    if (!item) {
+      approveEl.hidden = true;
+      return;
+    }
+    var what = node('div', 'what');
+    var name = node('b', '');
+    name.textContent = (item.name || '工具') + ' 要执行';
+    what.appendChild(name);
+    var code = node('code', '');
+    code.textContent = item.detail || '（没有可显示的内容）';
+    code.title = item.detail || '';
+    what.appendChild(code);
+
+    var act = node('div', 'act');
+    var no = node('button', '');
+    no.type = 'button';
+    no.textContent = '拒绝';
+    no.addEventListener('click', function () { answerApprove(false); });
+    var yes = node('button', 'yes');
+    yes.type = 'button';
+    yes.textContent = '允许';
+    yes.addEventListener('click', function () { answerApprove(true); });
+    act.appendChild(no);
+    act.appendChild(yes);
+
+    approveEl.appendChild(what);
+    approveEl.appendChild(act);
+    approveEl.hidden = false;
+  }
+
+  function answerApprove(ok) {
+    if (!pendingApproval) return;
+    var id = pendingApproval.id;
+    renderApprove(null);
+    api('/api/approve', { id: id, ok: ok }).then(function (r) {
+      if (!r.ok) { addNotice('审批没送出去：' + ((r.data && r.data.error) || '未知原因'), true); return; }
+      var list = (r.data && r.data.pending) || [];
+      if (list.length) renderApprove(detailOf(list[0]));
+      setStatus('执行中', true);
+    });
+  }
+
+  /** 后端的 pending 是 { id, name, args }，界面只要一行字。 */
+  function detailOf(item) {
+    var a = (item && item.args) || {};
+    return {
+      id: item.id,
+      name: item.name,
+      detail: String(a.command || a.path || a.name || '').slice(0, 800),
+    };
+  }
+
+  function syncApproval() {
+    var sel = $('cfg-approval');
+    if (sel) sel.value = approvalMode;
+  }
+
   function setRunning(on) {
     sendBtn.hidden = on;
     stopBtn.hidden = !on;
@@ -764,6 +848,12 @@
     }
     whereEl.textContent = s.day || '';
     if (s.usage) renderUsage(s.usage);
+    if (s.approval) { approvalMode = s.approval; syncApproval(); }
+    if (s.pending && s.pending.length) {
+      if (!pendingApproval || pendingApproval.id !== s.pending[0].id) renderApprove(detailOf(s.pending[0]));
+    } else if (pendingApproval) {
+      renderApprove(null);
+    }
     setRunning(Boolean(s.running));
     if (!s.running) setStatus(s.queued ? '排队 ' + s.queued + ' 条' : '就绪', false);
     if (!panel.hidden && !renamingId) renderSessions();
@@ -854,6 +944,14 @@
         break;
       case 'notice':
         addNotice(m.message);
+        break;
+      case 'approve':
+        renderApprove({ id: m.id, name: m.name, detail: m.detail || '' });
+        setStatus('等你确认', true);
+        break;
+      case 'approval-mode':
+        approvalMode = m.mode;
+        syncApproval();
         break;
       case 'queued':
         if (m.queued) addNotice('已排队，前面还有 ' + m.ahead + ' 条');
@@ -1327,6 +1425,7 @@
   // ── 模型服务设置 ──────────────────────────────────────────
   var cfgPanel = $('cfg'), cfgBase = $('cfg-base'), cfgKey = $('cfg-key'), cfgModel = $('cfg-model');
   var cfgIn = $('cfg-in'), cfgCached = $('cfg-cached'), cfgOut = $('cfg-out');
+  var cfgApproval = $('cfg-approval');
 
   function loadPricing() {
     api('/api/pricing').then(function (r) {
@@ -1354,6 +1453,7 @@
       cfgKey.placeholder = i.key || '';
     });
     loadPricing();
+    syncApproval();
   }
 
   function closeCfg() {
@@ -1384,6 +1484,21 @@
       if (!r.ok) { addNotice('单价保存失败：' + (r.data.error || '未知原因'), true); return; }
       if (r.data.usage) renderUsage(r.data.usage);
       addNotice(empty ? '已清除单价' : '单价已保存');
+    });
+  });
+
+  cfgApproval.addEventListener('change', function () {
+    var mode = cfgApproval.value;
+    api('/api/approval', { mode: mode }).then(function (r) {
+      if (!r.ok) {
+        addNotice('档位保存失败：' + ((r.data && r.data.error) || '未知原因'), true);
+        syncApproval();
+        return;
+      }
+      approvalMode = r.data.mode;
+      syncApproval();
+      if (r.data.state) applyState(r.data.state);
+      addNotice(mode === 'confirm' ? '已切到「需要确认」：shell 和写文件会先问你' : '已切到「自动执行」：命令不再问');
     });
   });
 

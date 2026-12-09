@@ -6,7 +6,7 @@ import { loadConfig } from './config.js';
 import { createLineRenderer } from './render.js';
 
 const FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-const ICON = { shell: '⚡', read_file: '▸', write_file: '✎', notebook_list: '▤', notebook_read: '▤', notebook_write: '▤', notebook_append: '▤', memory_read: '◈', memory_write: '◈', finish: '✔' };
+const ICON = { shell: '⚡', read_file: '▸', grep: '⌕', glob: '⌗', write_file: '✎', notebook_list: '▤', notebook_read: '▤', notebook_write: '▤', notebook_append: '▤', memory_read: '◈', memory_write: '◈', finish: '✔' };
 const COMMANDS = ['/new', '/sessions', '/resume', '/history', '/exit'];
 
 const oneLine = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
@@ -30,6 +30,7 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   const session = await agent.init();
   const today = await agent.prepare();
   const state = { running: false, controller: null, closed: false, closing: false, lastCtrlC: 0 };
+  let awaiting = null; // 正在等用户回答的工具审批
   const queue = [];
   const rl = readline.createInterface({ input, output: out, prompt: '', historySize: 500 });
   const rounds = () => roundsOf(agent.session.events).filter((r) => r.some((e) => e.type === 'user'));
@@ -87,6 +88,19 @@ export async function startRepl({ input = process.stdin, output = process.stdout
     if (lines.length > 3) write(chalk.dim('  │   … 共 ' + lines.length + ' 行\n'));
   });
   agent.on('notice', (m) => { spin.stop(); write(chalk.yellow('  ' + m + '\n')); });
+  // 「需要确认」档位：停下来问一句，回答走同一个输入行，不当成新消息
+  agent.on('approve', (info) => {
+    spin.stop();
+    awaiting = info;
+    const brief = String(info.args?.command ?? info.args?.path ?? info.args?.name ?? '').split('\n')[0].slice(0, 90);
+    write('\n' + chalk.yellow('  ? ') + chalk.bold(info.name) + (brief ? '  ' + chalk.dim(brief) : '') + '\n');
+    if (isTTY) {
+      rl.setPrompt(chalk.dim('    允许执行吗？(y/N) '));
+      rl.prompt(true);
+    } else {
+      write(chalk.dim('    允许执行吗？(y/N) '));
+    }
+  });
   agent.on('end', ({ done, summary, limited, memory }) => {
     spin.stop();
     if (!done) {
@@ -182,6 +196,15 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   }
   async function handleLine(raw) {
     const text = raw.trim();
+    if (awaiting) {
+      const ok = /^(y|yes|是|好|允许|ok)$/i.test(text);
+      agent.answerApproval(awaiting.id, ok);
+      awaiting = null;
+      write(ok ? chalk.green('    已允许\n') : chalk.red('    已拒绝\n'));
+      if (ok) spin.start('执行中');
+      else { rl.setPrompt(promptText()); rl.prompt(true); }
+      return;
+    }
     if (!text) return backToPrompt();
     if (isTTY) write('\n');
     if (text.startsWith('/')) { await handleCommand(text); return backToPrompt(); }

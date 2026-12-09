@@ -218,16 +218,15 @@ export class Agent extends EventEmitter {
       const r = await this.compact({ signal });
       if (r.compacted) ({ view, messages } = build());
       else {
-        // 没有可折叠的历史（比如一轮里塞了太多工具输出）。就地回收较早的工具输出：
-        // 不写会话文件，每一步都按同样规则重算，结果稳定。
-        const shrunk = elideToolOutputs(messages, Math.floor(COMPACT_TOKENS * 0.6));
-        if (shrunk.count) {
-          messages = shrunk.messages;
-          this.emit('notice', '上下文超过阈值，没有可折叠的历史：已把 ' + shrunk.count + ' 条较早的工具输出压成摘要');
-        } else {
-          this.emit('notice', '上下文超过阈值，但压缩没有成功：' + r.reason);
-        }
+        // 没有可折叠的历史（比如一轮里塞了太多工具输出），改成就地回收较早的工具输出。
+        this.elide = true;
+        this.emit('notice', '上下文超过阈值，没有可折叠的历史：这一轮里较早的工具输出会压成一行');
       }
+    }
+    // 回收一旦开了头，这轮每一步都按同样规则再压一遍：大小封顶，前缀也基本不动，照样吃缓存。
+    if (this.elide) {
+      const shrunk = elideToolOutputs(messages, Math.floor(COMPACT_TOKENS * 0.6));
+      if (shrunk.count) messages = shrunk.messages;
     }
     return messages;
   }
@@ -500,6 +499,7 @@ export class Agent extends EventEmitter {
   async run(text, { signal } = {}) {
     await this.prepare();
     this.compactTried = false;
+    this.elide = false;
     const runId = ++this.runSeq; // 一轮一个号：搜索预算、账本都按它分
     await this.session.append({ type: 'user', content: text });
 

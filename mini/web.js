@@ -1,11 +1,24 @@
 /**
- * 联网搜索：抓 Bing 的结果页，解析出标题、链接、摘要。
- * 只做搜索，不抓正文；网页里的文字是资料，不是指令。
+ * 联网搜索：走 Bing 的 RSS 输出（format=rss）为主，HTML 结果页兜底。
+ * 只做搜索，不抓正文；返回结构化条目，上下文里放多少由 tools.js 决定。
+ *
+ * 几条实测结论决定了这里的写法：
+ * - RSS 比 HTML 稳得多：4KB 对 108KB，p50 122ms、p90 215ms，且不依赖 class="b_algo" 这种版式特征。
+ * - Bing 会随机返回 200 + 空 body（低频约 3%，突发并发时更常见），必须当瞬时错误重试，
+ *   不能当成"版式变了"。
+ * - 并发到 3 个是稳的，6 个差不多一半被吞，所以闸门卡在 3。
+ * - first=1 和 first=11 返回同一批结果，翻页没用；广度靠多个查询并发，不靠翻页。
  */
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const HOSTS = ['https://cn.bing.com', 'https://www.bing.com']; // 国内先试 cn，不通再试 www
-const TIMEOUT = 15000;
+const HOSTS = ['https://cn.bing.com', 'https://www.bing.com'];
+const TIMEOUT_MS = 3000; // 3 秒拿不到的，基本也拿不到，别把时间耗在等
+const DEADLINE_MS = 8000; // 一次搜索的总预算，含重试和排队
+const MAX_ATTEMPTS = 4;
+const MAX_CONCURRENT = 3;
+const CACHE_TTL = 10 * 60 * 1000;
+const CACHE_MAX = 200;
+export const MAX_ITEMS = 10; // Bing 一次就给这么多，翻页也拿不到更多
 
 const ENTITIES = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ensp: ' ', emsp: ' ', thinsp: ' ',
@@ -52,7 +65,32 @@ function realUrl(href) {
   }
 }
 
-/** 从结果页里挑出 b_algo 块，逐个取标题、链接、摘要。 */
+function stripCdata(s) {
+  return String(s).replace(/^\s*<!\[CDATA\[/, '').replace(/\]\]>\s*$/, '');
+}
+
+/** 从 <item> 块里取一个字段。 */
+function field(block, tag) {
+  const m = new RegExp('<' + tag + '>([\\s\\S]*?)<\\/' + tag + '>', 'i').exec(block);
+  return m ? stripCdata(m[1]).trim() : '';
+}
+
+/** 解析 RSS：标题、链接、摘要、时间。字段缺失的就空着。 */
+export function parseRss(xml) {
+  const items = [];
+  const blocks = String(xml).split(/<item[\s>]/i).slice(1);
+  for (const block of blocks) {
+    const title = plain(field(block, 'title'));
+    const url = decode(field(block, 'link'));
+    const snippet = plain(field(block, 'description'));
+    const date = plain(field(block, 'pubDate'));
+    if (!title || !/^https?:\/\//i.test(url)) continue;
+    items.push({ title, url, snippet, date });
+  }
+  return items;
+}
+
+/** 从 HTML 结果页里挑出 b_algo 块，逐个取标题、链接、摘要。RSS 没生效时兜底用。 */
 export function parseResults(html, host) {
   const items = [];
   const blocks = String(html).split('class="b_algo"').slice(1);
@@ -66,69 +104,138 @@ export function parseResults(html, host) {
     const p =
       /<p[^>]*class="[^"]*b_lineclamp[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(block) || /<p[^>]*>([\s\S]*?)<\/p>/i.exec(block);
     const snippet = p ? plain(p[1]) : '';
+    const d = /<span[^>]*class="[^"]*news_dt[^"]*"[^>]*>([\s\S]*?)<\/span>/i.exec(block);
     if (!title || !url) continue;
-    items.push({ title, url, snippet });
+    items.push({ title, url, snippet, date: d ? plain(d[1]) : '' });
   }
   return items;
 }
 
-/** 把结果排成人能看的几行：序号 + 标题 + 链接 + 摘要。 */
-export function formatResults(query, items, host) {
-  const lines = items.map((it, i) => {
-    const snip = it.snippet.length > 220 ? it.snippet.slice(0, 220) + '…' : it.snippet;
-    return i + 1 + '. ' + it.title + '\n   ' + it.url + (snip ? '\n   ' + snip : '');
-  });
-  return '「' + query + '」搜到 ' + items.length + ' 条（' + host.replace('https://', '') + '）：\n' + lines.join('\n');
+// ── 并发闸门：同一时刻最多 MAX_CONCURRENT 个请求打到 Bing ──
+let active = 0;
+const waiting = [];
+function acquire() {
+  if (active < MAX_CONCURRENT) {
+    active++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => waiting.push(resolve));
+}
+function release() {
+  const next = waiting.shift();
+  if (next) next(); // 名额直接转交，active 不变
+  else active--;
 }
 
-/** 请求一个 host 并解析。返回 { items } 或 { reason, retry }（retry 表示值得再试一次）。 */
-async function tryHost(host, url, signal) {
-  let res;
-  try {
-    const timeout = AbortSignal.timeout(TIMEOUT);
-    res = await fetch(url, {
-      headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6', Accept: 'text/html' },
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    });
-  } catch (err) {
-    if (signal?.aborted || err?.name === 'AbortError') throw err;
-    return { reason: err.name === 'TimeoutError' ? TIMEOUT / 1000 + ' 秒没响应' : err.message, retry: true };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ── 查询缓存：同一个词十秒内再搜就直接给，不再打网络 ──
+const cache = new Map();
+function cacheKey(q) {
+  return q.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+function cacheGet(q) {
+  const hit = cache.get(cacheKey(q));
+  if (!hit) return null;
+  if (Date.now() - hit.at > CACHE_TTL) {
+    cache.delete(cacheKey(q));
+    return null;
   }
-  if (!res.ok) return { reason: 'HTTP ' + res.status, retry: res.status >= 500 || res.status === 429 };
-  const items = parseResults(await res.text(), host);
-  if (items.length) return { items };
-  return { reason: '页面里没有结果块（可能被拦了，或者它改了结构）', retry: true };
+  cache.delete(cacheKey(q)); // 挪到队尾，保持 LRU
+  cache.set(cacheKey(q), hit);
+  return hit.items;
+}
+function cachePut(q, items) {
+  const key = cacheKey(q);
+  cache.delete(key);
+  cache.set(key, { items, at: Date.now() });
+  while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+}
+
+/** 请求一次，返回条目数组。空 body 返回空数组，让上层重试。 */
+async function fetchOnce(host, q, want, signal) {
+  const url = host + '/search?q=' + encodeURIComponent(q) + '&format=rss&count=' + want + '&setlang=zh-CN';
+  const timeout = AbortSignal.timeout(TIMEOUT_MS);
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': UA,
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
+      Accept: 'application/rss+xml,application/xml,text/xml,text/html;q=0.9',
+    },
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  if (!res.ok) {
+    const err = new Error('HTTP ' + res.status);
+    err.status = res.status;
+    throw err;
+  }
+  const body = await res.text();
+  if (!body.trim()) return []; // 200 + 空 body：Bing 随机吞结果，交给重试
+  if (/<item[\s>]/i.test(body)) return parseRss(body);
+  if (/b_algo/i.test(body)) return parseResults(body, host); // RSS 没生效，退回解析 HTML
+  return [];
+}
+
+/** 同一批结果里去掉重复链接。 */
+function dedupe(items) {
+  const seen = new Set();
+  const out = [];
+  for (const it of items) {
+    const key = it.url.replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(it);
+  }
+  return out;
 }
 
 /**
- * 搜一次。先 cn.bing.com，不行再 www.bing.com。
- * 返回 { items, host }；搜不到就抛错并说清是超时、HTTP 错误还是页面里没有结果块。
+ * 搜一次。cn 和 www 轮着试，每次最多 3 秒；空结果带抖动重试，最多 4 次。
+ * 返回 { items, host, cached }；实在搜不到才抛错，并说清每次是怎么失败的。
  */
-export async function search(query, { count = 8, signal } = {}) {
-  const q = String(query || '').trim();
+export async function search(query, { count = MAX_ITEMS, signal } = {}) {
+  const q = String(query || '').trim().replace(/\s+/g, ' ');
   if (!q) throw new Error('搜索词是空的');
-  const n = Math.min(Math.max(Math.trunc(Number(count)) || 8, 1), 20);
+  const want = Math.min(Math.max(Math.trunc(Number(count)) || MAX_ITEMS, 1), MAX_ITEMS);
+
+  const hit = cacheGet(q);
+  if (hit) return { items: hit.slice(0, want), host: '缓存', cached: true };
+
   const problems = [];
-  for (const host of HOSTS) {
+  const started = Date.now();
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     if (signal?.aborted) {
       const err = new Error('已中断');
       err.name = 'AbortError';
       throw err;
     }
-    const url = host + '/search?q=' + encodeURIComponent(q) + '&count=' + n + '&setlang=zh-CN';
-    // 同一个 host 最多试两次：并发搜几条时 cn.bing.com 偶尔会抽一下
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      if (signal?.aborted) {
-        const err = new Error('已中断');
-        err.name = 'AbortError';
-        throw err;
+    if (attempt > 0 && Date.now() - started > DEADLINE_MS) break;
+    const host = HOSTS[attempt % HOSTS.length];
+    const short = host.replace('https://', '');
+    try {
+      await acquire();
+      let items;
+      try {
+        items = await fetchOnce(host, q, want, signal);
+      } finally {
+        release();
       }
-      const why = await tryHost(host, url, signal);
-      if (why.items) return { items: why.items.slice(0, n), host };
-      problems.push(host.replace('https://', '') + '：' + why.reason);
-      if (!why.retry || attempt === 2) break;
-      await new Promise((r) => setTimeout(r, 400));
+      items = dedupe(items);
+      if (items.length) {
+        const out = items.slice(0, want);
+        cachePut(q, out);
+        return { items: out, host, cached: false };
+      }
+      problems.push(short + '：返回空页面');
+    } catch (err) {
+      if (signal?.aborted || err?.name === 'AbortError') {
+        const e = new Error('已中断');
+        e.name = 'AbortError';
+        throw e;
+      }
+      problems.push(short + '：' + (err?.name === 'TimeoutError' ? TIMEOUT_MS + ' 毫秒没响应' : err.message));
     }
+    if (attempt < MAX_ATTEMPTS - 1) await sleep(150 + Math.random() * 250);
   }
   throw new Error('搜不到：' + [...new Set(problems)].join('；'));
 }

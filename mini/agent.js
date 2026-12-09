@@ -6,11 +6,14 @@ import { streamChat } from './llm.js';
 import { toolDefinitions, createTools } from './tools.js';
 import { SessionStore, buildMessages, repair, estimateTokens } from './session.js';
 import { readIndex, appendEntries } from './memory.js';
+import { saveModel } from './config.js';
 
 const MAX_STEPS = Number(process.env.MINI_MAX_STEPS) || 50;
 const KEEP_ROUNDS = Number(process.env.MINI_KEEP_ROUNDS) || 8; // 上下文里保留最近几轮原文
 const COMPACT_TOKENS = Number(process.env.MINI_COMPACT_TOKENS) || 24000; // 超过就压缩
 const TOOL_OUTPUT_LIMIT = 2000; // 工具输出超过这么多字符就落盘，上下文只留路径和开头
+// 只读工具之间没有依赖，同一个回合里可以并行执行
+const READONLY_TOOLS = new Set(['read_file', 'notebook_list', 'notebook_read', 'memory_read']);
 
 const SUMMARIZER =
   '你在压缩一段终端 agent 的对话记录。输出一段不超过 400 字的摘要，保留：用户的目标和约束、已经做了什么、关键决定和原因、产物的文件路径、还没做完的事。丢掉命令输出的细节、重复的尝试和客套话。只输出摘要正文，不要标题和解释。';
@@ -28,7 +31,7 @@ function sessionDirName(id) {
   return p(at.getHours()) + '-' + p(at.getMinutes()) + '-' + p(at.getSeconds()) + '-' + p(at.getMilliseconds(), 3);
 }
 
-function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, summary }) {
+function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, summary, now }) {
   const lines = [
     '你是 mini agent：一个模型 + 一个循环 + 几个工具，运行在用户的终端里。',
     '',
@@ -38,7 +41,7 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '- 启动目录：' + cwd + '（会话文件、记忆和记事本文件夹都在这里）',
     '- 工作区：' + workspaceDir + '，按日期分目录，日期下面再按会话分目录',
     '- 当天目录：' + workDir + '（本会话专用，shell 的当前目录；相对路径的写入都落在这里）',
-    '- 当前时间：' + new Date().toString(),
+    '- 当前时间：' + now,
     '- 命令会自动执行，不需要用户确认，也不要为"可能有风险"停下来。',
     '',
     '## 工具',
@@ -57,7 +60,7 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '## 笔记本（当前目标的工作笔记）',
     '- 记事本文件夹：' + notebookDir + '。一个目标一个目录，目录名是"日期-目标短名"，例如 ' + day + '-donut。',
     '- 目录里两个文件：plan.md（目标、步骤、进度，可以整份重写）和 log.md（只追加，用 notebook_append）。',
-    '- 接到需要动手的目标，先在目标目录里写 plan.md；每完成一步，往 log.md 追加一行。',
+    '- 只有任务要跨多轮、可能中断后再续做、或用户要求留笔记时，才在目标目录里写 plan.md，每完成一步往 log.md 追加一行；一次能做完的任务不写笔记本。',
     '- 笔记不会自动进上下文，需要时用 notebook_read 读回，不要指望上下文替你记住。',
     '- 大的中间结果放工作区，不要塞进笔记本。',
     '',
@@ -69,7 +72,10 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '',
     '## 怎么做事',
     '- 聊天和讨论：直接回答，不调用工具，不写笔记本。',
-    '- 需要动手的目标：先规划，再一步步执行并验证，直到目标达成，然后调用 finish。',
+    '- 需要动手的目标：想清楚要做什么，然后执行，直到目标达成，再调用 finish。',
+    '- 能一步做完的事就一步做完，不要为了显得稳妥多跑一轮。',
+    '- 写入类操作（write_file / notebook_write / memory_write）返回成功就是写好了：不要读回来确认，也不要用 shell 去验证文件是否存在。只有用户明确要求核对内容时才读回。',
+    '- 互相独立的命令在同一个回合里一次全部给出（并列多个 tool_call），有依赖的才分回合。',
     '- finish 的 summary 说清：做了什么、结果在哪里、哪些没做成。memory 填值得长期记住的事实，每条一句话；没有就传空数组。',
     '- 细节不确定时按合理假设继续，并把假设写进 log.md；不要停下来问。',
     '- 回答用中文，简洁，先给结论。',
@@ -111,11 +117,13 @@ export class Agent extends EventEmitter {
     this.day = dayString(new Date());
     this.workDir = path.join(workspaceDir, this.day);
     this.memoryIndex = '';
+    this.runStartedAt = new Date().toString();
   }
 
   /** 算出当天的工作目录，并重新读一遍记忆索引。 */
   async prepare() {
     this.day = dayString(new Date());
+    this.runStartedAt = new Date().toString(); // 一轮内固定，避免每步都改 system prompt
     this.workDir = path.join(this.workspaceDir, this.day, sessionDirName(this.session.id));
     this.memoryIndex = await readIndex(this.memoryDir);
     await fs.mkdir(this.workDir, { recursive: true }).catch(() => {});
@@ -142,6 +150,7 @@ export class Agent extends EventEmitter {
       workDir: this.workDir,
       memoryIndex: this.memoryIndex,
       summary,
+      now: this.runStartedAt,
     });
   }
 
@@ -226,6 +235,39 @@ export class Agent extends EventEmitter {
     return this.session.list();
   }
 
+  /** 换模型：从下一次调用模型开始生效，顺手记住这次选择。 */
+  async setModel(model) {
+    const name = String(model || '').trim();
+    if (!name) return { ok: false, reason: '模型为空' };
+    this.config.model = name;
+    saveModel(this.session.miniDir, name);
+    await this.session.append({ type: 'model', model: name });
+    return { ok: true, model: name };
+  }
+
+  /** 删会话；删的正好是当前会话时顺手开一个新的，别让界面指向已经不存在的文件。 */
+  async deleteSession(id) {
+    const wasCurrent = id === this.session.id;
+    const removed = await this.session.remove(id);
+    if (!removed) return { ok: false, reason: '没有这个会话：' + id };
+    if (wasCurrent) await this.newSession();
+    return { ok: true, id, wasCurrent };
+  }
+
+  /** 改名：当前会话直接追加事件，别的会话写进它自己的文件。 */
+  async renameSession(id, title) {
+    const t = String(title || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (!t) return { ok: false, reason: '标题为空' };
+    if (id === this.session.id) {
+      await this.session.append({ type: 'rename', title: t });
+      return { ok: true, title: t };
+    }
+    const list = await this.listSessions();
+    if (!list.some((s) => s.id === id)) return { ok: false, reason: '没有这个会话：' + id };
+    const ok = await this.session.appendTo(id, { type: 'rename', title: t });
+    return ok ? { ok: true, title: t } : { ok: false, reason: '写入失败' };
+  }
+
   /** 按 id 或 id 前缀恢复一个会话；当前会话是追加日志，不会有未落盘的内容。 */
   async resume(id) {
     const list = await this.listSessions();
@@ -287,7 +329,8 @@ export class Agent extends EventEmitter {
 
         let summary = null;
         let memory = [];
-        for (const call of calls) {
+        // 先解析参数，再决定这一批调用并行还是按顺序跑
+        const prepared = calls.map((call) => {
           const name = call.function?.name || '(未知工具)';
           const raw = call.function?.arguments || '';
           let args = {};
@@ -297,15 +340,18 @@ export class Agent extends EventEmitter {
           } catch {
             parsed = false;
           }
+          return { call, name, args, raw, parsed };
+        });
 
+        // 跑一个调用。finish 就地处理；其余返回结果，什么时候落盘由调用方决定。
+        const runOne = async ({ call, name, args, raw, parsed }, deferWrite) => {
           if (name === 'finish' && parsed) {
             this.emit('tool', { name, args });
             summary = String(args.summary ?? '');
             memory = Array.isArray(args.memory) ? args.memory : [];
             await this.session.append({ type: 'tool', tool_call_id: call.id, content: '已记录完成。' });
-            continue;
+            return { finish: true };
           }
-
           this.emit('tool', { name, args });
           let result;
           if (!parsed) {
@@ -320,7 +366,22 @@ export class Agent extends EventEmitter {
             }
           }
           this.emit('tool_result', { name, result });
-          await this.session.append({ type: 'tool', tool_call_id: call.id, content: await this.fit(result, name) });
+          const content = await this.fit(result, name);
+          if (!deferWrite) await this.session.append({ type: 'tool', tool_call_id: call.id, content });
+          return { content };
+        };
+
+        // 只读工具之间没有依赖，可以并行；shell 和写入保持顺序，免得互相打架。
+        const canParallel = prepared.length > 1 && prepared.every((p) => p.parsed && READONLY_TOOLS.has(p.name));
+        if (canParallel) {
+          const outcomes = await Promise.all(prepared.map((p) => runOne(p, true)));
+          // 按原始顺序落盘，保证 tool 消息和 tool_calls 的顺序对得上
+          for (let i = 0; i < outcomes.length; i++) {
+            if (outcomes[i].finish) continue;
+            await this.session.append({ type: 'tool', tool_call_id: prepared[i].call.id, content: outcomes[i].content });
+          }
+        } else {
+          for (const p of prepared) await runOne(p, false);
         }
 
         if (summary !== null) {

@@ -28,6 +28,12 @@ export function newSessionId() {
   return new Date().toISOString().replace(/[:.]/g, '-');
 }
 
+/** 会话 id 直接拼成文件名，所以只放行不会跳出 sessions 目录的字符。 */
+export function isSessionId(id) {
+  const s = String(id || '');
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s) && !s.includes('..');
+}
+
 function shortTitle(text) {
   const first = String(text || '').trim().split('\n')[0];
   return first.length > 30 ? first.slice(0, 30) + '…' : first;
@@ -121,6 +127,32 @@ export class SessionStore {
 
   title() {
     return titleFrom(this.meta, this.events);
+  }
+
+  /** 删掉一个会话文件；id 不合法或文件不在就当没有。 */
+  async remove(id) {
+    if (!isSessionId(id)) return false;
+    try {
+      await fs.unlink(path.join(this.dir, id + '.jsonl'));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 给别的会话追加一个事件（改名用，不切过去）。 */
+  async appendTo(id, event) {
+    if (!isSessionId(id)) return false;
+    try {
+      await fs.appendFile(
+        path.join(this.dir, id + '.jsonl'),
+        JSON.stringify({ ...event, ts: new Date().toISOString() }) + '\n',
+        'utf8'
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async list() {

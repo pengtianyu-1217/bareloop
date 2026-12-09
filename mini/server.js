@@ -9,7 +9,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { Agent } from './agent.js';
-import { loadConfig } from './config.js';
+import { loadConfig, listModels, readSavedModel, readProviderOverride, saveProviderOverride, saveModel } from './config.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.MINI_PORT) || 8787;
@@ -24,13 +24,19 @@ const queue = [];
 let current = null;
 let seq = 0;
 
+const MINI_DIR = path.join(cwd, '.mini');
+
 let config;
 try {
-  config = loadConfig();
+  config = loadConfig({ miniDir: MINI_DIR });
 } catch (err) {
   console.error('\n' + err.message + '\n');
   process.exit(1);
 }
+
+// 上次在界面里选的模型优先，MINI_MODEL 显式指定时以环境变量为准
+const savedModel = process.env.MINI_MODEL ? '' : readSavedModel(MINI_DIR);
+if (savedModel) config.model = savedModel;
 
 const agent = new Agent({
   config,
@@ -38,7 +44,7 @@ const agent = new Agent({
   workspaceDir: path.join(cwd, 'workspace'),
   notebookDir: path.join(cwd, 'notebook'),
   memoryDir: path.join(cwd, 'memory'),
-  miniDir: path.join(cwd, '.mini'),
+  miniDir: MINI_DIR,
 });
 
 // ── 事件转发 ──────────────────────────────────────────────────
@@ -130,6 +136,13 @@ function history(limit) {
     if (ev.type === 'user' || rounds.length === 0) rounds.push([]);
     rounds[rounds.length - 1].push(ev);
   }
+  // 第一条用户消息之前的事件（换模型、改名）挂到第一轮里，别整轮丢掉
+  let lead = [];
+  if (rounds.length && !rounds[0].some((ev) => ev.type === 'user')) lead = rounds.shift();
+  if (lead.length) {
+    if (!rounds.length) rounds.push([]);
+    rounds[0] = lead.concat(rounds[0]);
+  }
   const usable = rounds.filter((round) => round.some((ev) => ev.type === 'user'));
   return usable.slice(-limit).map((round) =>
     round
@@ -145,6 +158,7 @@ function history(limit) {
         }
         if (ev.type === 'goal_done') return { kind: 'done', text: String(ev.summary ?? '') };
         if (ev.type === 'summary') return { kind: 'notice', text: '（更早的对话已压缩成摘要）' };
+        if (ev.type === 'model') return { kind: 'notice', text: '已切换到模型 ' + String(ev.model ?? '') };
         return null;
       })
       .filter(Boolean)
@@ -267,6 +281,23 @@ async function openEvents(req, res) {
   });
 }
 
+function maskKey(key) {
+  const s = String(key || '');
+  if (!s) return '';
+  return s.length <= 10 ? '••••' : s.slice(0, 4) + '••••' + s.slice(-4);
+}
+
+/** 界面上显示的当前服务：地址、掩码后的密钥、来源。 */
+function providerInfo() {
+  return {
+    baseURL: config.baseURL,
+    key: maskKey(config.apiKey),
+    model: config.model,
+    source: config.source || 'file',
+    saved: Boolean(readProviderOverride(MINI_DIR)),
+  };
+}
+
 async function serveUi(res) {
   try {
     const html = await fs.readFile(path.join(HERE, 'ui.html'), 'utf8');
@@ -291,6 +322,8 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/state') return json(res, await state());
     if (p === '/api/history') return json(res, { rounds: history(Number(url.searchParams.get('limit')) || 30) });
     if (p === '/api/sessions') return json(res, { list: await agent.listSessions(), current: agent.session.id });
+    if (p === '/api/models') return json(res, { current: agent.config.model, list: listModels(agent.config.model, MINI_DIR) });
+    if (req.method === 'GET' && p === '/api/provider') return json(res, { ok: true, info: providerInfo() });
 
     if (req.method === 'POST' && p === '/api/upload') {
       const raw = safeName(url.searchParams.get('name'));
@@ -333,6 +366,55 @@ const server = http.createServer(async (req, res) => {
       if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
       emit({ type: 'session', state: await state() });
       return json(res, { ok: true, state: await state() });
+    }
+
+    if (req.method === 'POST' && p === '/api/model') {
+      if (current) return json(res, { ok: false, error: '正在运行，先中断' }, 409);
+      const body = await readJson(req);
+      const r = await agent.setModel(body.model);
+      if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
+      const st = await state();
+      emit({ type: 'model', model: r.model, state: st });
+      return json(res, { ok: true, state: st });
+    }
+
+    if (req.method === 'POST' && p === '/api/rename') {
+      const body = await readJson(req);
+      const id = String(body.id || agent.session.id);
+      const r = await agent.renameSession(id, body.title);
+      if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
+      const st = await state();
+      emit({ type: 'sessions', state: st, renamed: id, title: r.title });
+      return json(res, { ok: true, state: st, title: r.title });
+    }
+
+    if (req.method === 'POST' && p === '/api/delete') {
+      const body = await readJson(req);
+      const id = String(body.id || '');
+      // 当前会话正被写盘，跑着的时候不动它
+      if (id === agent.session.id && current) return json(res, { ok: false, error: '正在运行，先中断' }, 409);
+      const r = await agent.deleteSession(id);
+      if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
+      const st = await state();
+      emit({ type: 'sessions', state: st, removed: id, wasCurrent: r.wasCurrent });
+      return json(res, { ok: true, state: st, wasCurrent: r.wasCurrent });
+    }
+
+    if (req.method === 'POST' && p === '/api/provider') {
+      if (current) return json(res, { ok: false, error: '正在运行，先中断' }, 409);
+      const body = await readJson(req);
+      const r = saveProviderOverride(MINI_DIR, body);
+      if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
+      config.baseURL = r.baseURL;
+      config.apiKey = r.apiKey;
+      if (r.model) {
+        config.model = r.model;
+        saveModel(MINI_DIR, r.model);
+      }
+      config.source = 'mini';
+      const st = await state();
+      emit({ type: 'provider', info: providerInfo(), state: st });
+      return json(res, { ok: true, info: providerInfo(), state: st });
     }
 
     if (p === '/' || p === '/index.html') return serveUi(res);

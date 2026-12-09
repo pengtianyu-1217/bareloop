@@ -4,11 +4,13 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#f5f5f5">
+<script>try{if(localStorage.getItem('mini-theme')==='dark')document.documentElement.setAttribute('data-theme','dark');}catch(e){}</script>
 <title>mini agent</title>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600&family=Noto+Serif+SC:wght@400;600&display=swap" rel="stylesheet">
 <style>
   *, *::before, *::after { box-sizing: border-box; }
   :root {
+    color-scheme: light;
     --paper: #f5f5f5;
     --paper-2: #ececec;
     --card: #ffffff;
@@ -22,6 +24,20 @@
     --ok: #2f7d5d;
     --bad: #c0392b;
     --link: #2e5aa8;
+    --accent-line: rgba(235,108,54,0.55);
+    --bar: rgba(245,245,245,0.92);
+    --wash-1: rgba(45,49,66,.04);
+    --wash-2: rgba(45,49,66,.06);
+    --wash-3: rgba(45,49,66,.08);
+    --wash-4: rgba(45,49,66,.13);
+    --wash-5: rgba(45,49,66,.24);
+    --scrim: rgba(45,49,66,.16);
+    --scroll: rgba(45,49,66,.18);
+    --scroll-hover: rgba(45,49,66,.32);
+    --shadow-menu: 0 18px 50px rgba(45,49,66,.16);
+    --shadow-panel: -12px 0 40px rgba(45,49,66,.08);
+    --shadow-box: 0 1px 2px rgba(45,49,66,.04);
+    --bad-tint: rgba(192,57,43,.1);
     --font-sans: 'Geist', 'Noto Sans SC', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
     --font-serif: 'Instrument Serif', 'Noto Serif SC', 'Songti SC', 'SimSun', serif;
     --font-mono: 'Geist Mono', ui-monospace, Consolas, Menlo, monospace;
@@ -37,7 +53,7 @@
   .topbar {
     flex: none; display: flex; align-items: flex-end; justify-content: space-between; gap: 16px;
     padding: 15px 20px 11px; border-bottom: 1px solid var(--rule);
-    background: rgba(245,245,245,0.92);
+    background: var(--bar);
   }
   .eyebrow { font-family: var(--font-mono); font-size: 10px; letter-spacing: .18em; text-transform: uppercase; color: var(--soft); }
   .topbar h1 {
@@ -46,12 +62,57 @@
   }
   .meta { font-family: var(--font-mono); font-size: 11px; color: var(--soft); display: flex; gap: 6px; align-items: center; margin-top: 3px; white-space: nowrap; overflow: hidden; }
   .meta .sep { opacity: .5; }
+  .title-edit { cursor: text; border-radius: 5px; }
+  .title-edit:hover { background: var(--wash-2); }
+  .title-input {
+    font-family: var(--font-serif); font-weight: 400; font-size: 20px; letter-spacing: -.01em;
+    margin: 1px 0 0; padding: 0 6px; width: 46vw; max-width: 100%; outline: none;
+    color: var(--ink); background: var(--card); border: 1px solid var(--accent-line); border-radius: 6px;
+  }
+  .pill {
+    font: inherit; font-family: var(--font-mono); font-size: 11px; color: var(--muted);
+    display: inline-flex; align-items: center; gap: 4px; max-width: 36vw;
+    background: transparent; border: 1px solid transparent; border-radius: 6px;
+    padding: 1px 5px; margin-left: -5px; cursor: pointer; transition: .15s;
+  }
+  .pill:hover { background: var(--card); border-color: var(--rule); color: var(--ink); }
+  .pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pill svg { flex: none; opacity: .55; }
+  .pill:hover svg { opacity: .9; }
+
+  .menu {
+    position: fixed; z-index: 35; top: 58px; left: 16px; width: min(340px, calc(100vw - 32px));
+    max-height: min(62vh, 520px); display: flex; flex-direction: column;
+    background: var(--card); border: 1px solid var(--rule); border-radius: 12px;
+    box-shadow: var(--shadow-menu); animation: pop .12s ease-out;
+  }
+  @keyframes pop { from { opacity: 0; transform: translateY(-4px); } }
+  .menu-head { padding: 9px 9px 8px; border-bottom: 1px solid var(--rule-soft); }
+  .menu-search {
+    width: 100%; font: inherit; font-size: 13px; color: var(--ink); background: var(--paper);
+    border: 1px solid var(--rule); border-radius: 8px; padding: 6px 9px; outline: none;
+  }
+  .menu-search:focus { border-color: rgba(235,108,54,.5); }
+  .menu-list { overflow-y: auto; padding: 5px; flex: 1; overscroll-behavior: contain; }
+  .mm-item {
+    display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+    font: inherit; font-family: var(--font-mono); font-size: 12px; color: var(--muted);
+    background: none; border: none; border-radius: 7px; padding: 6px 9px; cursor: pointer;
+  }
+  .mm-item:hover { background: var(--wash-2); color: var(--ink); }
+  .mm-item.on { background: var(--accent-tint); color: var(--ink); }
+  .mm-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mm-tag { flex: none; font-family: var(--font-sans); font-size: 10px; color: var(--soft); opacity: .8; }
+  .mm-check { flex: none; color: var(--accent); font-size: 12px; }
+  .mm-empty { padding: 12px 10px; font-family: var(--font-mono); font-size: 11.5px; color: var(--soft); }
   .actions { display: flex; gap: 8px; flex: none; }
   .ghost {
     font: inherit; font-size: 12.5px; color: var(--muted); background: transparent; cursor: pointer;
     border: 1px solid var(--rule); border-radius: 8px; padding: 5px 11px; transition: .15s;
   }
-  .ghost:hover { background: var(--card); border-color: rgba(45,49,66,.24); color: var(--ink); }
+  .ghost:hover { background: var(--card); border-color: var(--wash-5); color: var(--ink); }
+  .ghost-icon { display: inline-flex; align-items: center; justify-content: center; padding: 5px 8px; }
+  .ghost-icon svg { display: block; }
 
   .stream { flex: 1; overflow-y: auto; overscroll-behavior: contain; }
   .wrap { max-width: 760px; margin: 0 auto; padding: 0 20px; }
@@ -70,7 +131,7 @@
   .md h3 { font-size: 14.5px; font-weight: 600; margin: 16px 0 6px; }
   .md ul, .md ol { margin: 0 0 10px; padding-left: 22px; }
   .md li { margin: 3px 0; }
-  .md code { font-family: var(--font-mono); font-size: 12.5px; background: rgba(45,49,66,.06); padding: 1px 5px; border-radius: 4px; }
+  .md code { font-family: var(--font-mono); font-size: 12.5px; background: var(--wash-2); padding: 1px 5px; border-radius: 4px; }
   .md pre {
     background: var(--card); border: 1px solid var(--rule); border-radius: 8px;
     padding: 12px 14px; overflow-x: auto; margin: 10px 0;
@@ -103,48 +164,125 @@
   .done .tag { font-family: var(--font-mono); font-size: 10px; letter-spacing: .16em; text-transform: uppercase; color: var(--accent); display: block; margin-bottom: 5px; }
   .notice { font-family: var(--font-mono); font-size: 11.5px; color: var(--soft); }
   .notice.bad { color: var(--bad); }
-
   .composer { flex: none; border-top: 1px solid var(--rule); background: var(--paper); padding: 10px 0 calc(12px + env(safe-area-inset-bottom)); }
   .box {
     display: flex; align-items: flex-end; gap: 8px;
     background: var(--card); border: 1px solid var(--rule); border-radius: 14px;
-    padding: 6px 6px 6px 14px; box-shadow: 0 1px 2px rgba(45,49,66,.04); transition: border-color .15s, box-shadow .15s;
+    padding: 6px 6px 6px 14px; box-shadow: var(--shadow-box); transition: border-color .15s, box-shadow .15s;
   }
-  .box:focus-within { border-color: rgba(235,108,54,.55); box-shadow: 0 0 0 3px var(--accent-tint); }
+  .box:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-tint); }
   .box textarea {
     flex: 1; border: none; outline: none; resize: none; background: transparent;
-    font-family: inherit; font-size: 16px; line-height: 1.55; color: var(--ink); max-height: 38vh; padding: 5px 0;
+    font-family: inherit; font-size: 16px; line-height: 1.55; color: var(--ink);
+    max-height: 38vh; min-height: 35px; padding: 5px 0; overflow-y: auto;
   }
   .box textarea::placeholder { color: var(--soft); }
   .icon-btn { flex: none; width: 34px; height: 34px; border-radius: 50%; border: none; cursor: pointer; font-size: 15px; display: grid; place-items: center; transition: .15s; }
   #send { background: var(--accent); color: #fff; }
   #send:hover { filter: brightness(1.07); }
   #send:disabled { opacity: .38; cursor: default; }
-  #stop { background: rgba(192,57,43,.1); color: var(--bad); }
-  #attach { background: rgba(45,49,66,.06); color: var(--muted); }
-  #attach:hover { background: rgba(45,49,66,.13); color: var(--ink); }
+  #stop { background: var(--bad-tint); color: var(--bad); }
+  #attach { background: var(--wash-2); color: var(--muted); }
+  #attach:hover { background: var(--wash-4); color: var(--ink); }
   #attach svg { display: block; }
   .hint { display: flex; justify-content: space-between; gap: 12px; margin-top: 7px; padding: 0 4px; font-family: var(--font-mono); font-size: 10.5px; color: var(--soft); }
   .hint .busy { color: var(--accent); }
 
-  .panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(360px, 88vw); background: var(--card); border-left: 1px solid var(--rule); z-index: 30; display: flex; flex-direction: column; box-shadow: -12px 0 40px rgba(45,49,66,.08); }
-  .panel-head { display: flex; justify-content: space-between; align-items: center; padding: 15px 16px 11px; border-bottom: 1px solid var(--rule-soft); }
-  .session-list { overflow-y: auto; padding: 6px; flex: 1; }
-  .session { padding: 9px 11px; border-radius: 9px; cursor: pointer; display: flex; gap: 9px; align-items: flex-start; }
-  .session:hover { background: rgba(45,49,66,.04); }
+  .panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(360px, 88vw); background: var(--card); border-left: 1px solid var(--rule); z-index: 30; display: flex; flex-direction: column; box-shadow: var(--shadow-panel); }
+  .panel-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 15px 16px 11px; border-bottom: 1px solid var(--rule-soft); }
+  .panel-tools { display: flex; gap: 6px; }
+  .panel-search { padding: 8px 10px; border-bottom: 1px solid var(--rule-soft); }
+  .panel-search input {
+    width: 100%; font: inherit; font-size: 13px; color: var(--ink); background: var(--paper);
+    border: 1px solid var(--rule); border-radius: 8px; padding: 6px 9px; outline: none;
+  }
+  .panel-search input:focus { border-color: var(--accent-line); }
+  .session-list { overflow-y: auto; padding: 6px; flex: 1; overscroll-behavior: contain; }
+  .session { padding: 9px 8px 9px 11px; border-radius: 9px; cursor: pointer; display: flex; gap: 9px; align-items: center; }
+  .session:hover { background: var(--wash-1); }
   .session.active { background: var(--accent-tint); }
-  .session .s-dot { width: 6px; height: 6px; border-radius: 50%; background: transparent; flex: none; margin-top: 7px; }
+  .session .s-dot { width: 6px; height: 6px; border-radius: 50%; background: transparent; flex: none; }
   .session.active .s-dot { background: var(--accent); }
   .session .s-body { min-width: 0; flex: 1; }
   .session .s-title { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .session .s-title.untitled { color: var(--soft); }
   .session .s-meta { font-family: var(--font-mono); font-size: 10.5px; color: var(--soft); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .scrim { position: fixed; inset: 0; background: rgba(45,49,66,.16); z-index: 25; }
+  .s-actions { display: flex; gap: 2px; flex: none; opacity: 0; transition: opacity .12s; }
+  .session:hover .s-actions, .session.confirm .s-actions, .s-actions:focus-within { opacity: 1; }
+  .s-act {
+    display: grid; place-items: center; font: inherit; font-size: 11.5px; color: var(--soft);
+    background: none; border: none; border-radius: 5px; padding: 3px 5px; cursor: pointer; transition: .12s;
+  }
+  .s-act:hover { background: var(--wash-3); color: var(--ink); }
+  .s-act.danger { color: var(--soft); }
+  .s-act.danger:hover, .s-act.danger.on { color: var(--bad); background: var(--bad-tint); }
+  .s-act.on { padding: 3px 8px; font-weight: 500; }
+  .s-rename {
+    width: 100%; font: inherit; font-size: 13px; color: var(--ink); background: var(--paper);
+    border: 1px solid var(--accent-line); border-radius: 6px; padding: 2px 6px; outline: none;
+  }
+  .s-empty { padding: 26px 12px; text-align: center; font-family: var(--font-mono); font-size: 11.5px; color: var(--soft); }
+  .panel-foot { flex: none; padding: 8px 12px; border-top: 1px solid var(--rule-soft); font-family: var(--font-mono); font-size: 10.5px; color: var(--soft); }
+  .cfg-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 13px; overflow-y: auto; }
+  .cfg-row { display: flex; flex-direction: column; gap: 5px; font-family: var(--font-mono); font-size: 11px; color: var(--soft); }
+  .cfg-row input {
+    font-family: var(--font-mono); font-size: 12.5px; color: var(--ink); background: var(--paper);
+    border: 1px solid var(--rule); border-radius: 8px; padding: 8px 10px; outline: none; width: 100%;
+  }
+  .cfg-row input:focus { border-color: var(--accent-line); }
+  .cfg-save { align-self: flex-start; }
+  .menu-foot { flex: none; padding: 4px; border-top: 1px solid var(--rule-soft); }
+  .scrim { position: fixed; inset: 0; background: var(--scrim); z-index: 25; }
+  @media (hover: none) { .session .s-actions { opacity: 1; } }
+  .stream::-webkit-scrollbar, .menu-list::-webkit-scrollbar, .session-list::-webkit-scrollbar, .tool-out::-webkit-scrollbar { width: 9px; height: 9px; }
+  .stream::-webkit-scrollbar-thumb, .menu-list::-webkit-scrollbar-thumb, .session-list::-webkit-scrollbar-thumb, .tool-out::-webkit-scrollbar-thumb {
+    background: var(--scroll); border: 2px solid transparent; border-radius: 6px; background-clip: content-box;
+  }
+  .stream::-webkit-scrollbar-thumb:hover, .menu-list::-webkit-scrollbar-thumb:hover, .session-list::-webkit-scrollbar-thumb:hover, .tool-out::-webkit-scrollbar-thumb:hover {
+    background: var(--scroll-hover); background-clip: content-box;
+  }
+  .stream::-webkit-scrollbar-track, .menu-list::-webkit-scrollbar-track, .session-list::-webkit-scrollbar-track, .tool-out::-webkit-scrollbar-track { background: transparent; }
   [hidden] { display: none !important; }
+
+  /* 深色主题：手动切换，不跟系统走 */
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --paper: #16171a;
+    --paper-2: #1c1e23;
+    --card: #23252c;
+    --ink: #e9eaef;
+    --muted: #b6bbc8;
+    --soft: #949aa9;
+    --rule: rgba(233,234,239,0.16);
+    --rule-soft: rgba(233,234,239,0.09);
+    --accent: #ff8f63;
+    --accent-tint: rgba(255,143,99,0.16);
+    --ok: #5fce9b;
+    --bad: #ff8577;
+    --link: #8fb6f5;
+    --accent-line: rgba(255,143,99,0.6);
+    --bar: rgba(22,23,26,0.92);
+    --wash-1: rgba(233,234,239,0.05);
+    --wash-2: rgba(233,234,239,0.07);
+    --wash-3: rgba(233,234,239,0.10);
+    --wash-4: rgba(233,234,239,0.15);
+    --wash-5: rgba(233,234,239,0.28);
+    --scrim: rgba(0,0,0,0.6);
+    --scroll: rgba(233,234,239,0.20);
+    --scroll-hover: rgba(233,234,239,0.36);
+    --shadow-menu: 0 18px 50px rgba(0,0,0,0.55);
+    --shadow-panel: -12px 0 40px rgba(0,0,0,0.45);
+    --shadow-box: 0 1px 2px rgba(0,0,0,0.3);
+    --bad-tint: rgba(255,133,119,0.16);
+  }
+  html[data-theme="dark"] #send { color: #1a1207; }
 
   @media (max-width: 640px) {
     .topbar { padding: 11px 14px 9px; gap: 10px; align-items: center; }
     .topbar h1 { font-size: 17px; max-width: 52vw; }
+    .title-input { font-size: 17px; width: 52vw; }
     .meta .hide-sm { display: none; }
+    .pill { max-width: 44vw; }
     .wrap { padding: 0 14px; }
     .log { padding: 16px 0 20px; gap: 14px; }
     .msg.user { max-width: 92%; }
@@ -157,12 +295,21 @@
 <header class="topbar">
   <div class="brand">
     <div class="eyebrow">mini agent</div>
-    <h1 id="title">新会话</h1>
-    <div class="meta"><span id="model">—</span><span class="sep">·</span><span id="where" class="hide-sm">—</span></div>
+    <h1 id="title" class="title-edit" title="点击改会话名">新会话</h1>
+    <input id="title-input" class="title-input" type="text" maxlength="80" spellcheck="false" hidden>
+    <div class="meta">
+      <button id="model-btn" class="pill" type="button" title="切换模型">
+        <span id="model">—</span>
+        <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <span class="sep hide-sm">·</span><span id="where" class="hide-sm">—</span>
+    </div>
   </div>
   <div class="actions">
+    <button id="theme-btn" class="ghost ghost-icon" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor"/></svg>
+    </button>
     <button id="sessions-btn" class="ghost" type="button">会话</button>
-    <button id="new-btn" class="ghost" type="button">新会话</button>
   </div>
 </header>
 
@@ -188,10 +335,35 @@
 <aside class="panel" id="panel" hidden>
   <div class="panel-head">
     <span class="eyebrow">会话</span>
-    <button id="panel-close" class="ghost" type="button">关闭</button>
+    <div class="panel-tools">
+      <button id="panel-new" class="ghost" type="button">新建</button>
+      <button id="panel-close" class="ghost" type="button">关闭</button>
+    </div>
   </div>
+  <div class="panel-search"><input id="session-search" type="search" placeholder="搜索标题或时间" autocomplete="off"></div>
   <div class="session-list" id="session-list"></div>
+  <div class="panel-foot" id="session-count"></div>
 </aside>
+
+<div class="menu" id="model-menu" hidden>
+  <div class="menu-head"><input id="model-search" class="menu-search" type="search" placeholder="搜索模型" autocomplete="off"></div>
+  <div class="menu-list" id="model-list"></div>
+  <div class="menu-foot"><button id="cfg-open" class="mm-item" type="button"><span class="mm-name">模型服务</span></button></div>
+</div>
+
+<aside class="panel" id="cfg" hidden>
+  <div class="panel-head">
+    <span class="eyebrow">模型服务</span>
+    <div class="panel-tools"><button id="cfg-close" class="ghost" type="button">关闭</button></div>
+  </div>
+  <div class="cfg-body">
+    <label class="cfg-row"><span>地址</span><input id="cfg-base" type="text" spellcheck="false" autocapitalize="off" placeholder="https://api.example.com/v1"></label>
+    <label class="cfg-row"><span>密钥</span><input id="cfg-key" type="password" spellcheck="false" autocapitalize="off"></label>
+    <label class="cfg-row"><span>模型</span><input id="cfg-model" type="text" spellcheck="false" autocapitalize="off"></label>
+    <button id="cfg-save" class="ghost cfg-save" type="button">保存</button>
+  </div>
+</aside>
+
 <div class="scrim" id="scrim" hidden></div>
 
 <script>
@@ -208,21 +380,47 @@
     var opt = { method: body ? 'POST' : 'GET', headers: {} };
     if (body) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
     return fetch(withToken(p), opt).then(function (r) {
-      return r.json().then(function (j) { return { ok: r.ok, data: j }; }, function () { return { ok: r.ok, data: {} }; });
-    }, function (err) { return { ok: false, data: { error: err.message } }; });
+      // 后端被改过但进程还是旧的，新接口只会回纯文本 404；提示要说到点子上
+      return r.text().then(function (text) {
+        var data = null;
+        try { data = JSON.parse(text); } catch (e) { data = null; }
+        if (data && typeof data === 'object') return { ok: r.ok, status: r.status, data: data };
+        return {
+          ok: false,
+          status: r.status,
+          data: {
+            error: r.status === 404
+              ? '服务端没有这个接口'
+              : (String(text || '').trim().slice(0, 120) || '服务端返回 ' + r.status),
+          },
+        };
+      }, function () { return { ok: false, status: r.status, data: { error: '服务端返回 ' + r.status } }; });
+    }, function (err) { return { ok: false, status: 0, data: { error: err.message } }; });
   }
 
   var $ = function (id) { return document.getElementById(id); };
   var stream = $('stream'), log = $('log'), input = $('input'), form = $('form');
   var sendBtn = $('send'), stopBtn = $('stop'), statusEl = $('status');
   var fileInput = $('file'), attachBtn = $('attach');
-  var titleEl = $('title'), modelEl = $('model'), whereEl = $('where');
+  var titleEl = $('title'), titleInput = $('title-input'), modelEl = $('model');
+  var modelBtn = $('model-btn'), modelMenu = $('model-menu'), modelList = $('model-list'), modelSearch = $('model-search');
+  var whereEl = $('where');
   var panel = $('panel'), scrim = $('scrim'), sessionList = $('session-list');
+  var sessionSearch = $('session-search'), sessionCount = $('session-count');
 
   var cur = null;
   var lastTool = null;
   var stick = true;
   var frame = 0;
+
+  // 会话和模型的状态：面板列表、当前 id / 标题 / 模型，以及面板里正在进行的确认和改名
+  var currentId = '';
+  var currentTitle = '';
+  var currentModel = '';
+  var sessionData = [];
+  var models = [];
+  var confirmId = '';
+  var renamingId = '';
 
   stream.addEventListener('scroll', function () {
     stick = stream.scrollTop + stream.clientHeight >= stream.scrollHeight - 80;
@@ -366,13 +564,21 @@
   function applyState(s) {
     if (!s) return;
     if (s.session) {
-      titleEl.textContent = s.session.title || '新会话';
-      document.title = (s.session.title || '新会话') + ' · mini agent';
+      currentId = s.session.id;
+      currentTitle = s.session.title || '';
+      if (titleInput.hidden) titleEl.textContent = currentTitle || '新会话';
+      titleEl.title = '点击改会话名';
+      document.title = (currentTitle || '新会话') + ' · mini agent';
     }
-    modelEl.textContent = s.model || '—';
+    if (s.model) {
+      currentModel = s.model;
+      modelEl.textContent = s.model;
+      modelBtn.title = '当前模型 ' + s.model + ' · 点击切换';
+    }
     whereEl.textContent = s.day || '';
     setRunning(Boolean(s.running));
     if (!s.running) setStatus(s.queued ? '排队 ' + s.queued + ' 条' : '就绪', false);
+    if (!panel.hidden && !renamingId) renderSessions();
   }
 
   // ── 历史 ──────────────────────────────────────────────────
@@ -475,6 +681,20 @@
         applyState(m.state);
         loadHistory();
         break;
+      case 'model':
+        if (m.state) applyState(m.state);
+        addNotice('已切换到模型 ' + m.model);
+        break;
+      case 'provider':
+        if (m.state) applyState(m.state);
+        loadModels();
+        break;
+      case 'sessions':
+        if (m.state) applyState(m.state);
+        if (m.removed && confirmId === m.removed) confirmId = '';
+        if (m.wasCurrent) { log.innerHTML = ''; loadHistory(); }
+        if (!panel.hidden) loadSessions();
+        break;
     }
   }
 
@@ -524,7 +744,12 @@
     }
   });
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape') abort();
+    if (e.key !== 'Escape') return;
+    if (!modelMenu.hidden) { closeMenu(); return; }
+    if (!panel.hidden) { closePanel(); return; }
+    if (!cfgPanel.hidden) { closeCfg(); return; }
+    if (!titleInput.hidden) { endTitleEdit(false); return; }
+    abort();
   });
 
   // ── 上传 ──────────────────────────────────────────────────
@@ -594,59 +819,360 @@
   stopBtn.addEventListener('click', abort);
 
   // ── 会话面板 ──────────────────────────────────────────────
-  function shortId(id) {
-    return String(id || '').replace(/^(\d{4}-\d{2}-\d{2})T/, '$1 ').replace(/-\d{3}Z$/, '').replace(/T/, ' ');
+  var ICON = {
+    pencil: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17v3Z"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>'
+  };
+
+  function pad2(n) { return String(n).padStart(2, '0'); }
+  function fmtTime(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    var now = new Date();
+    var hm = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    return d.toDateString() === now.toDateString() ? hm : pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + hm;
+  }
+
+  function loadSessions() {
+    return api('/api/sessions').then(function (r) {
+      if (!r.ok) return;
+      sessionData = r.data.list || [];
+      if (r.data.current) currentId = r.data.current;
+      renderSessions();
+    });
+  }
+
+  function renderSessions() {
+    var q = sessionSearch.value.trim().toLowerCase();
+    var list = sessionData.filter(function (s) {
+      if (!q) return true;
+      return (s.title || '').toLowerCase().indexOf(q) >= 0 || s.id.toLowerCase().indexOf(q) >= 0;
+    });
+    sessionList.innerHTML = '';
+    sessionCount.textContent = q
+      ? '匹配 ' + list.length + ' / 共 ' + sessionData.length + ' 个会话'
+      : '共 ' + sessionData.length + ' 个会话';
+    if (!list.length) {
+      var empty = node('div', 's-empty');
+      empty.textContent = q ? '没有匹配的会话' : '还没有会话';
+      sessionList.appendChild(empty);
+      return;
+    }
+    list.forEach(function (s) { sessionList.appendChild(sessionRow(s)); });
+  }
+
+  function sessionRow(s) {
+    var active = s.id === currentId;
+    var row = node('div', 'session' + (active ? ' active' : '') + (confirmId === s.id ? ' confirm' : ''));
+    row.appendChild(node('span', 's-dot'));
+    var body = node('div', 's-body');
+
+    if (renamingId === s.id) {
+      var inp = node('input', 's-rename');
+      inp.type = 'text';
+      inp.value = s.title || '';
+      inp.placeholder = '会话标题';
+      inp.maxLength = 80;
+      body.appendChild(inp);
+      row.appendChild(body);
+      setTimeout(function () { inp.focus(); inp.select(); }, 0);
+      var done = function (commit) {
+        if (renamingId !== s.id) return;
+        renamingId = '';
+        var v = inp.value.trim();
+        if (!commit || !v || v === (s.title || '')) { renderSessions(); return; }
+        api('/api/rename', { id: s.id, title: v }).then(function (r) {
+          if (!r.ok) addNotice('改名失败：' + (r.data.error || '未知原因'), true);
+          else if (r.data.state) applyState(r.data.state);
+          loadSessions();
+        });
+      };
+      inp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); done(true); }
+        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
+      });
+      inp.addEventListener('blur', function () { done(true); });
+      inp.addEventListener('click', function (e) { e.stopPropagation(); });
+      return row;
+    }
+
+    var t = node('div', 's-title' + (s.title ? '' : ' untitled'));
+    t.textContent = s.title || '（未命名）';
+    var meta = node('div', 's-meta');
+    meta.textContent = (fmtTime(s.updatedAt) || '—') + ' · ' + s.count + ' 条';
+    meta.title = s.id;
+    body.appendChild(t);
+    body.appendChild(meta);
+
+    var actions = node('div', 's-actions');
+    if (confirmId === s.id) {
+      var yes = node('button', 's-act danger on');
+      yes.type = 'button';
+      yes.textContent = '删除';
+      var no = node('button', 's-act');
+      no.type = 'button';
+      no.textContent = '取消';
+      yes.addEventListener('click', function (e) { e.stopPropagation(); doDelete(s.id); });
+      no.addEventListener('click', function (e) { e.stopPropagation(); confirmId = ''; renderSessions(); });
+      actions.appendChild(yes);
+      actions.appendChild(no);
+    } else {
+      var ren = node('button', 's-act');
+      ren.type = 'button';
+      ren.title = '重命名';
+      ren.innerHTML = ICON.pencil;
+      var del = node('button', 's-act danger');
+      del.type = 'button';
+      del.title = '删除';
+      del.innerHTML = ICON.trash;
+      ren.addEventListener('click', function (e) { e.stopPropagation(); renamingId = s.id; renderSessions(); });
+      del.addEventListener('click', function (e) { e.stopPropagation(); confirmId = s.id; renderSessions(); });
+      actions.appendChild(ren);
+      actions.appendChild(del);
+    }
+    row.appendChild(body);
+    row.appendChild(actions);
+
+    row.addEventListener('click', function () {
+      if (confirmId || renamingId) return;
+      if (active) { closePanel(); return; }
+      api('/api/resume', { id: s.id }).then(function (r) {
+        if (!r.ok) { addNotice('切换失败：' + (r.data.error || '未知原因'), true); return; }
+        closePanel();
+        applyState(r.data.state);
+        log.innerHTML = '';
+        loadHistory();
+      });
+    });
+    return row;
+  }
+
+  function doDelete(id) {
+    api('/api/delete', { id: id }).then(function (r) {
+      confirmId = '';
+      if (!r.ok) {
+        addNotice('删除失败：' + (r.data.error || '未知原因'), true);
+        renderSessions();
+        return;
+      }
+      if (r.data.wasCurrent) { log.innerHTML = ''; loadHistory(); }
+      if (r.data.state) applyState(r.data.state);
+      loadSessions();
+    });
   }
 
   function openPanel() {
+    closeCfg();
     panel.hidden = false;
     scrim.hidden = false;
-    sessionList.innerHTML = '';
-    api('/api/sessions').then(function (r) {
-      var list = r.data.list || [];
-      if (!list.length) { sessionList.innerHTML = '<div class="notice">还没有其他会话</div>'; return; }
-      list.forEach(function (s) {
-        var row = node('div', 'session' + (s.id === r.data.current ? ' active' : ''));
-        var body = node('div', 's-body');
-        var t = node('div', 's-title');
-        t.textContent = s.title || '（无标题）';
-        var meta = node('div', 's-meta');
-        meta.textContent = shortId(s.id) + ' · ' + s.count + ' 条';
-        body.appendChild(t);
-        body.appendChild(meta);
-        row.appendChild(node('span', 's-dot'));
-        row.appendChild(body);
-        row.addEventListener('click', function () {
-          api('/api/resume', { id: s.id }).then(function (res) {
-            if (!res.ok) { alert(res.data.error || '切换失败'); return; }
-            closePanel();
-            applyState(res.data.state);
-            loadHistory();
-          });
-        });
-        sessionList.appendChild(row);
-      });
+    confirmId = '';
+    renamingId = '';
+    sessionSearch.value = '';
+    renderSessions();
+    loadSessions();
+  }
+  function closePanel() {
+    panel.hidden = true;
+    if (cfgPanel.hidden) scrim.hidden = true;
+    confirmId = '';
+    renamingId = '';
+  }
+  sessionSearch.addEventListener('input', renderSessions);
+
+  // ── 模型菜单 ──────────────────────────────────────────────
+  function loadModels() {
+    return api('/api/models').then(function (r) {
+      if (!r.ok) {
+        modelList.innerHTML = '';
+        var why = node('div', 'mm-empty');
+        why.textContent = '读不到模型列表：' + (r.data.error || '未知原因');
+        modelList.appendChild(why);
+        return;
+      }
+      models = r.data.list || [];
+      if (r.data.current) { currentModel = r.data.current; modelEl.textContent = currentModel; }
+      renderModels();
     });
   }
-  function closePanel() { panel.hidden = true; scrim.hidden = true; }
 
-  $('sessions-btn').addEventListener('click', openPanel);
-  $('panel-close').addEventListener('click', closePanel);
-  scrim.addEventListener('click', closePanel);
+  function renderModels() {
+    var q = modelSearch.value.trim().toLowerCase();
+    var list = models.filter(function (m) { return !q || m.name.toLowerCase().indexOf(q) >= 0; });
+    modelList.innerHTML = '';
+    if (!list.length) {
+      modelList.innerHTML = '<div class="mm-empty">' + (q ? '没有匹配的模型' : '没有可用模型') + '</div>';
+      return;
+    }
+    list.forEach(function (m) {
+      var row = node('button', 'mm-item' + (m.name === currentModel ? ' on' : ''));
+      row.type = 'button';
+      row.title = m.name + (m.toolCall === false ? '（不支持工具调用）' : '');
+      var nm = node('span', 'mm-name');
+      nm.textContent = m.name;
+      row.appendChild(nm);
+      if (m.toolCall === false) {
+        var tag = node('span', 'mm-tag');
+        tag.textContent = '无工具';
+        row.appendChild(tag);
+      }
+      if (m.name === currentModel) {
+        var ck = node('span', 'mm-check');
+        ck.textContent = '✓';
+        row.appendChild(ck);
+      }
+      row.addEventListener('click', function () { switchModel(m.name); });
+      modelList.appendChild(row);
+    });
+  }
 
-  $('new-btn').addEventListener('click', function () {
+  // 菜单贴着模型胶囊下面展开，换行宽度和窄屏都适用
+  function placeMenu() {
+    var r = modelBtn.getBoundingClientRect();
+    var w = Math.min(340, window.innerWidth - 32);
+    modelMenu.style.width = w + 'px';
+    modelMenu.style.top = Math.round(r.bottom + 8) + 'px';
+    modelMenu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8)) + 'px';
+  }
+
+  function openMenu() {
+    modelMenu.hidden = false;
+    modelSearch.value = '';
+    placeMenu();
+    renderModels();
+    loadModels();
+    modelSearch.focus();
+  }
+  function closeMenu() { modelMenu.hidden = true; }
+
+  function switchModel(name) {
+    if (name === currentModel) { closeMenu(); return; }
+    api('/api/model', { model: name }).then(function (r) {
+      closeMenu();
+      if (!r.ok) { addNotice('切换模型失败：' + (r.data.error || '未知原因'), true); return; }
+      if (r.data.state) applyState(r.data.state);
+    });
+  }
+  modelBtn.addEventListener('click', function () { if (modelMenu.hidden) openMenu(); else closeMenu(); });
+  modelSearch.addEventListener('input', renderModels);
+  document.addEventListener('mousedown', function (e) {
+    if (modelMenu.hidden) return;
+    if (modelMenu.contains(e.target) || modelBtn.contains(e.target)) return;
+    closeMenu();
+  });
+
+  // ── 模型服务设置 ──────────────────────────────────────────
+  var cfgPanel = $('cfg'), cfgBase = $('cfg-base'), cfgKey = $('cfg-key'), cfgModel = $('cfg-model');
+
+  function openCfg() {
+    closeMenu();
+    panel.hidden = true;
+    confirmId = '';
+    renamingId = '';
+    cfgPanel.hidden = false;
+    scrim.hidden = false;
+    api('/api/provider').then(function (r) {
+      if (!r.ok) { addNotice('读不到服务配置：' + (r.data.error || '未知原因'), true); return; }
+      var i = r.data.info || {};
+      cfgBase.value = i.baseURL || '';
+      cfgModel.value = i.model || '';
+      cfgKey.value = '';
+      cfgKey.placeholder = i.key || '';
+    });
+  }
+
+  function closeCfg() {
+    if (!cfgPanel || cfgPanel.hidden) return;
+    cfgPanel.hidden = true;
+    if (panel.hidden) scrim.hidden = true;
+  }
+
+  $('cfg-open').addEventListener('click', openCfg);
+  $('cfg-close').addEventListener('click', closeCfg);
+  $('cfg-save').addEventListener('click', function () {
+    var body = { baseURL: cfgBase.value.trim(), apiKey: cfgKey.value.trim(), model: cfgModel.value.trim() };
+    api('/api/provider', body).then(function (r) {
+      if (!r.ok) { addNotice('保存失败：' + (r.data.error || '未知原因'), true); return; }
+      cfgKey.value = '';
+      if (r.data.info) cfgKey.placeholder = r.data.info.key || '';
+      if (r.data.state) applyState(r.data.state);
+      closeCfg();
+      addNotice('已保存');
+      loadModels();
+    });
+  });
+
+  // ── 会话名 ────────────────────────────────────────────────
+  var titleEditAt = 0;
+  function startTitleEdit() {
+    if (!titleInput.hidden) return;
+    titleInput.value = currentTitle || '';
+    titleEl.hidden = true;
+    titleInput.hidden = false;
+    titleEditAt = Date.now();
+    // 等这一下点击的焦点处理结束再抓焦点，否则立刻会被 blur 掉
+    setTimeout(function () { titleInput.focus(); titleInput.select(); }, 0);
+  }
+  function endTitleEdit(commit) {
+    if (titleInput.hidden) return;
+    var v = titleInput.value.trim();
+    titleInput.hidden = true;
+    titleEl.hidden = false;
+    if (!commit || !v || v === currentTitle) return;
+    api('/api/rename', { title: v }).then(function (r) {
+      if (!r.ok) { addNotice('改名失败：' + (r.data.error || '未知原因'), true); return; }
+      if (r.data.state) applyState(r.data.state);
+      if (!panel.hidden) loadSessions();
+    });
+  }
+  titleEl.addEventListener('click', startTitleEdit);
+  titleInput.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); endTitleEdit(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); endTitleEdit(false); }
+  });
+  titleInput.addEventListener('blur', function () {
+    if (Date.now() - titleEditAt < 300) return; // 刚点开就失焦是点击本身的副作用，不算放弃
+    endTitleEdit(true);
+  });
+
+  // ── 新建 ──────────────────────────────────────────────────
+  function newSession() {
     api('/api/new', {}).then(function (r) {
-      if (!r.ok) { alert(r.data.error || '新建失败'); return; }
+      if (!r.ok) { addNotice('新建失败：' + (r.data.error || '未知原因'), true); return; }
+      closePanel();
       applyState(r.data.state);
       log.innerHTML = '';
       input.focus();
     });
+  }
+
+  $('sessions-btn').addEventListener('click', openPanel);
+  $('panel-close').addEventListener('click', closePanel);
+  $('panel-new').addEventListener('click', newSession);
+  scrim.addEventListener('click', function () { closePanel(); closeCfg(); });
+
+  // ── 主题 ──────────────────────────────────────────────────
+  var themeBtn = $('theme-btn');
+  function setTheme(t) {
+    if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+    else document.documentElement.removeAttribute('data-theme');
+    try { localStorage.setItem('mini-theme', t); } catch (e) { /* 隐私模式下存不了就算了 */ }
+    var m = document.querySelector('meta[name="theme-color"]');
+    if (m) m.setAttribute('content', t === 'dark' ? '#16171a' : '#f5f5f5');
+  }
+  themeBtn.addEventListener('click', function () {
+    setTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
   });
 
   // ── 启动 ──────────────────────────────────────────────────
   api('/api/state').then(function (r) { if (r.ok) applyState(r.data); });
   loadHistory();
   autosize();
+  // 字体晚到会让第一次量出来的高度是 0，等字体就绪再量一次
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(autosize).catch(function () {});
+  window.addEventListener('resize', function () {
+    autosize();
+    if (!modelMenu.hidden) placeMenu();
+  });
   input.focus();
 })();
 </script>

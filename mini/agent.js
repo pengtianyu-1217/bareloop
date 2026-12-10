@@ -558,7 +558,7 @@ export class Agent extends EventEmitter {
   async run(text, { signal } = {}) {
     await this.prepare();
     // 后台任务活过一轮，下一轮得知道它们在：只在开轮时算一次，别每步都查
-    this.pendingJobs = await jobSummary(this.session.miniDir);
+    this.pendingJobs = await jobSummary(this.session.miniDir, this.workDir);
     this.compactTried = false;
     this.filterCalls = 0;
     const runId = ++this.runSeq; // 一轮一个号：搜索预算、账本都按它分

@@ -694,9 +694,15 @@ async function tailOf(file, lines) {
  * 给内核用：一轮开始时还在跑的后台任务，一句话一个。没有就返回空串。
  * 任务能活过一轮，但下一轮的模型看不到这一点——不主动说，它就会当没这回事。
  */
-export async function jobSummary(miniDir) {
+export async function jobSummary(miniDir, workDir) {
   const recs = await listJobs(miniDir);
-  const live = recs.filter((rec) => !rec.stopped && jobState(rec).running);
+  // 多会话：只提醒本会话起的任务。登记表是全局的，但别的会话在后台跑什么，
+  // 这个会话管不着、也不该在开工时被打岔。cwd 就是起任务时的当天会话目录，
+  // 按它的最后一段比对，跨天之后（workspace/<新的一天>/<同一会话>/）也还认得出。
+  const mine = workDir
+    ? recs.filter((rec) => path.basename(String(rec.cwd || '')) === path.basename(workDir))
+    : recs;
+  const live = mine.filter((rec) => !rec.stopped && jobState(rec).running);
   if (!live.length) return '';
   const rows = live.map((rec) => {
     const st = jobState(rec);

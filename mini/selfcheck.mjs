@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { Agent } from '../mini/agent.js';
 import { appendEntries, readIndex, isDuplicate, normalizeFact, indexEntries } from '../mini/memory.js';
+import { buildMessages, foldPoint, repair, estimateTokens } from '../mini/session.js';
+import { toolDefinitions } from '../mini/tools.js';
 
 const base = path.join(os.tmpdir(), 'bareloop-selfcheck-' + process.pid);
 await fs.rm(base, { recursive: true, force: true });
@@ -112,6 +114,71 @@ assert.ok(t.ok && t.text.includes('主体→环境')); ok('索引只留指针，
 const idx = await readIndex(dirs.memoryDir);
 assert.strictEqual(indexEntries(idx).length, 1);
 ok('索引条数可数、可审计');
+
+// ── 6. 压缩：摘要上记锚点，绝不能把当前这一轮切空 ──────────────
+const turn = (r, steps) => {
+  const out = [{ type: 'user', content: '第 ' + r + ' 轮任务' }];
+  for (let s = 0; s < steps; s++) {
+    const id = 'c' + r + '_' + s;
+    out.push({
+      type: 'assistant',
+      message: { role: 'assistant', content: '', tool_calls: [{ id, type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+    });
+    out.push({ type: 'tool', tool_call_id: id, content: 'x'.repeat(2000) });
+  }
+  return out;
+};
+const sEvents = [];
+for (let r = 0; r < 10; r++) sEvents.push(...turn(r, 3));
+
+const sView = buildMessages(sEvents, { keepRounds: 8 });
+assert.strictEqual(sView.messages.filter((m) => m.role === 'user').length, 8, '超过 keepRounds 时只留最近 8 轮');
+assert.ok(sView.dropped.length > 0, '多出来的轮次要被折叠');
+
+const sSum = { type: 'summary', content: '（摘要）', from: sView.keepIndex };
+const sAfter = buildMessages([...sEvents, sSum], { keepRounds: 8 });
+assert.ok(sAfter.messages.length > 0, '摘要追加在末尾后，上下文不能变成空的');
+assert.strictEqual(sAfter.messages[0].role, 'user');
+assert.strictEqual(sAfter.messages.filter((m) => m.role === 'user').length, 8);
+assert.ok(sAfter.messages[sAfter.messages.length - 1].role === 'tool', '最近一轮的工具结果还要在');
+assert.strictEqual(buildMessages([...sEvents, sSum], { keepRounds: 8 }).dropped.length, 0, '折过一次就不该再有可折叠的历史');
+ok('摘要记锚点 → 压缩后当前这一轮还在，且不会重复折叠');
+
+// 旧写法「只取最后一个摘要之后」为什么是错的：摘要本身就在末尾
+let badStart = 0;
+[...sEvents, sSum].forEach((ev, i) => {
+  if (ev.type === 'summary') badStart = i + 1;
+});
+assert.strictEqual([...sEvents, sSum].length - badStart, 0);
+ok('旧写法按「最后一个摘要之后」切会切出 0 个事件——被吞掉的就是当前这一轮');
+
+// 老会话的摘要没有锚点：宁可整段重新带上，也不能丢内容
+const sLegacy = buildMessages([...sEvents, { type: 'summary', content: '（老格式）' }], { keepRounds: 8 });
+assert.strictEqual(sLegacy.messages.length, sView.messages.length, '没有锚点的老摘要不能少给模型内容');
+ok('老格式摘要（没有锚点）不会丢历史');
+
+// 单轮任务：轮数不满 keepRounds，按轮折叠永远失败，只能在轮内折
+const sOne = turn(0, 20);
+const sCut = foldPoint(sOne, 0);
+assert.ok(sCut != null, '单轮超过阈值时应该能在轮内找到切点');
+const sOneAfter = buildMessages([...sOne, { type: 'summary', content: '（摘要）', from: sCut, keepUser: 0 }], { keepRounds: 8 });
+assert.strictEqual(sOneAfter.messages[0].role, 'user');
+assert.strictEqual(sOneAfter.messages[0].content, '第 0 轮任务', '轮内折叠必须留下这一轮的用户消息');
+assert.ok(estimateTokens(sOneAfter.messages) * 4 < estimateTokens(sOne), '轮内折叠要真的把上下文压下来');
+const sFixed = repair(sOneAfter.messages);
+const sNeed = new Set(sOneAfter.messages.filter((m) => m.role === 'assistant' && m.tool_calls).flatMap((m) => m.tool_calls.map((c) => c.id)));
+const sGot = new Set(sFixed.filter((m) => m.role === 'tool').map((m) => m.tool_call_id));
+assert.ok([...sNeed].every((id) => sGot.has(id)), '切点必须落在整组边界上，工具调用和结果不能分家');
+assert.strictEqual(sFixed.filter((m) => m.role === 'tool' && String(m.content).includes('会话中断')).length, 0, '整组边界上不该需要补占位');
+ok('单轮任务也能折叠：用户消息留着，切点落在整组边界、不需要补占位');
+
+assert.strictEqual(foldPoint(sOne, 0, { keepGroups: 19 }), null, '不够整组丢就不折，宁可只提示');
+ok('整组不够丢时返回 null，不切出半截工具调用');
+
+// ── 7. 上下文估算要把 tools schema 算进去 ──────────────────────
+assert.ok(a.estimate([]) > 4000, '空上下文的估算也该有 tools schema 的量级（约 3.8k×1.2），实际 ' + a.estimate([]));
+assert.ok(a.estimate([{ role: 'user', content: 'x'.repeat(400) }]) > a.estimate([]) + 100, '消息很少时也不能把 tools 漏掉');
+ok('上下文估算包含 tools schema（空上下文 ' + a.estimate([]) + ' token）');
 
 await fs.rm(base, { recursive: true, force: true });
 console.log('\n全部通过');

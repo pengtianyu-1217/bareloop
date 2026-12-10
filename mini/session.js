@@ -256,32 +256,80 @@ export async function readSessionFile(miniDir, id) {
 }
 
 /**
- * 把事件还原成接口能接受的消息：只取最后一个摘要之后的内容，并保留最近 keepRounds 轮。
+ * 把事件还原成接口能接受的消息：从最后一个摘要的锚点开始，保留最近 keepRounds 轮。
  * dropped 是这一轮被折叠掉的事件，压缩时拿它去生成新摘要。
+ *
+ * 锚点是摘要事件上记的 from（绝对下标），不是「最后一个摘要之后」：摘要本来就 append 在
+ * 日志末尾，按 i+1 切会把压缩时保留下来的这一轮整个切空，模型这一步只拿到 system prompt。
  */
 export function buildMessages(events, { keepRounds = 8 } = {}) {
-  let start = 0;
   let summary = '';
-  events.forEach((ev, i) => {
-    if (ev.type === 'summary') {
-      summary = ev.content || '';
-      start = i + 1;
+  let from = 0;
+  let keepUser = -1;
+  events.forEach((ev) => {
+    if (ev.type !== 'summary') return;
+    summary = ev.content || '';
+    if (Number.isInteger(ev.from)) {
+      from = Math.min(Math.max(0, ev.from), events.length);
+      keepUser = Number.isInteger(ev.keepUser) ? ev.keepUser : -1;
+    } else {
+      // 老摘要没记锚点：宁可整段重新带上，也不能把当前这一轮丢掉
+      from = 0;
+      keepUser = -1;
     }
   });
   const rounds = [];
-  for (const ev of events.slice(start)) {
-    if (ev.type === 'user' || !rounds.length) rounds.push([]);
-    rounds[rounds.length - 1].push(ev);
+  const starts = [];
+  for (let i = from; i < events.length; i++) {
+    if (events[i].type === 'user' || !rounds.length) {
+      rounds.push([]);
+      starts.push(i);
+    }
+    rounds[rounds.length - 1].push(events[i]);
   }
   const keptFrom = Math.max(0, rounds.length - keepRounds);
   const messages = [];
+  // 轮内折叠时这一轮的用户消息单独留在最前面：它落在 from 之前，不进 rounds
+  if (keepUser >= 0 && keepUser < from) {
+    const m = toMessage(events[keepUser]);
+    if (m) messages.push(m);
+  }
   for (const round of rounds.slice(keptFrom)) {
     for (const ev of round) {
       const m = toMessage(ev);
       if (m) messages.push(m);
     }
   }
-  return { summary, messages, dropped: rounds.slice(0, keptFrom).flat() };
+  // 接口要求消息从 user 开始：锚点落在 assistant 上时补一句说明
+  if (messages.length && messages[0].role !== 'user') {
+    messages.unshift({ role: 'user', content: '（更早的步骤已折叠进摘要。）' });
+  }
+  return {
+    summary,
+    messages,
+    dropped: rounds.slice(0, keptFrom).flat(),
+    // 保留区间的起点（绝对下标）：压缩时用它算下一个锚点
+    keepIndex: starts[keptFrom] ?? events.length,
+    keepUser,
+  };
+}
+
+/**
+ * 单轮没有按轮可折叠的历史时找轮内切点：跳过开头的用户消息，
+ * 整组整组（assistant + 它的工具结果）地丢掉前面的，保留最后 keepGroups 组。
+ * 返回保留内容的起点下标；整组不够丢就返回 null，宁可不折叠也不切出半截工具调用。
+ */
+export function foldPoint(events, start, { keepGroups = 4, minGroups = 2 } = {}) {
+  let i = start;
+  while (i < events.length && events[i].type !== 'assistant') i++;
+  const groups = [];
+  while (i < events.length && events[i].type === 'assistant') {
+    groups.push(i);
+    i++;
+    while (i < events.length && events[i].type === 'tool') i++;
+  }
+  if (groups.length - keepGroups < minGroups) return null;
+  return groups[groups.length - keepGroups];
 }
 
 function toMessage(ev) {

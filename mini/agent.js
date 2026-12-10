@@ -4,7 +4,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { streamChat } from './llm.js';
 import { toolDefinitions, createTools, jobSummary } from './tools.js';
-import { SessionStore, buildMessages, repair, estimateTokens, estimateText } from './session.js';
+import { SessionStore, buildMessages, foldPoint, repair, estimateTokens, estimateText } from './session.js';
 import { trim, extract } from './filter.js';
 import { readIndex, appendEntries } from './memory.js';
 import { saveModel, modelInfo, readPricing, readApproval, saveApproval } from './config.js';
@@ -39,6 +39,13 @@ function isRisky(name, args) {
 // 到步数上限的收尾那一轮只留 finish：工具定义还在，模型不会把调用当正文吐出来，
 // 又只够得着收尾这一个动作。给 tool_choice:'none' 不行——网关会把 tools 整段剥掉（实测 prompt 少 2500 token）。
 const CLOSING_TOOLS = toolDefinitions.filter((d) => d.function?.name === 'finish');
+// 上下文估算的安全系数。偏低有两处：tools schema 根本不在 messages 里（以前完全没算），
+// 以及按 4 字符 1 token 算代码和 JSON 偏乐观。
+// 实测校准（2026-12-10 那个会话的 50 步，每步拿本地估算和接口回的 usage.prompt 对）：
+// 只估 messages 时估算/实际 中位 0.823，加上 tools schema 后 0.871（p10 0.866 / p90 0.994），
+// 折回去就是 1.15。偏差跟内容有关（前 10 步几乎正好，后面中文工具结果多了才偏低），
+// 所以用一个中位数而不是精确公式；宁可早折一点，也别等到超窗口才发现估少了。
+const TOKEN_SAFETY = 1.15;
 // 会落盘的工具：用来判断一轮里到底有没有产出
 const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'notebook_write', 'notebook_append']);
 // 连续这么多步只有只读、且还没有任何产物，就明确要求它先落盘，别一直读到撞上限
@@ -278,6 +285,15 @@ export class Agent extends EventEmitter {
     });
   }
 
+  /**
+   * 上下文 token 估算：消息估 + 工具 schema 估，再乘安全系数。
+   * 工具 schema 每步都发给接口，但它不在 messages 里，以前完全没算进去。
+   */
+  estimate(messages) {
+    if (this._toolTokens == null) this._toolTokens = estimateText(JSON.stringify(toolDefinitions));
+    return Math.ceil((estimateTokens(messages) + this._toolTokens) * TOKEN_SAFETY);
+  }
+
   /** 每次调用模型前装配上下文；超过阈值就先压缩一次。 */
   async context({ signal } = {}) {
     // 记忆索引不在这里读：它嵌在 system prompt 里，轮内每步重读一次，写记忆就会让前缀整段失效。
@@ -291,7 +307,7 @@ export class Agent extends EventEmitter {
     };
     let { view, messages } = build();
     // 一轮里最多试一次压缩：折叠不动就只提示一次，不每一步都重试
-    if (!this.compactTried && estimateTokens(messages) > this.compactTokens) {
+    if (!this.compactTried && this.estimate(messages) > this.compactTokens) {
       this.compactTried = true;
       const r = await this.compact({ signal });
       if (r.compacted) ({ view, messages } = build());
@@ -314,11 +330,37 @@ export class Agent extends EventEmitter {
     return messages;
   }
 
-  /** 把最近 K 轮之前的历史折叠成一段摘要，追加一条 summary 事件。 */
+  /**
+   * 把最近 K 轮之前的历史折叠成一段摘要，追加一条 summary 事件。
+   * 摘要上记锚点（from 是保留区间的起点下标，keepUser 是轮内折叠时留下的那条用户消息）：
+   * 下次 buildMessages 从锚点起算，不按「最后一个摘要之后」切。
+   *
+   * 轮数不满 keepRounds 的单轮任务，dropped 恒为空，按轮折叠永远失败；
+   * 这时退一步折轮内：整组丢这一轮最前面的几步，用户消息留在最前面不动。
+   * 一轮只折一次（compactTried），所以改写前缀的代价也只付一次。
+   */
   async compact({ signal } = {}) {
-    const view = buildMessages(this.session.events, { keepRounds: this.keepRounds });
-    if (!view.dropped.length) return { compacted: false, reason: '没有可以折叠的历史' };
-    let transcript = view.dropped.map(describe).filter(Boolean).join('\n');
+    const events = this.session.events;
+    const view = buildMessages(events, { keepRounds: this.keepRounds });
+    let from;
+    let keepUser;
+    let dropped;
+    if (view.dropped.length) {
+      from = view.keepIndex;
+      keepUser = -1;
+      dropped = view.dropped;
+    } else {
+      const cut = foldPoint(events, view.keepIndex);
+      if (cut == null) return { compacted: false, reason: '没有可以折叠的历史' };
+      from = cut;
+      keepUser = view.keepUser;
+      if (keepUser < 0) {
+        for (let i = view.keepIndex; i < cut; i++) if (events[i].type === 'user') keepUser = i;
+      }
+      dropped = events.slice(view.keepIndex, cut);
+    }
+    if (!dropped.length) return { compacted: false, reason: '没有可以折叠的历史' };
+    let transcript = dropped.map(describe).filter(Boolean).join('\n');
     if (transcript.length > 20000) transcript = '（更早的内容已省略）\n' + transcript.slice(-20000);
     const prompt = [
       view.summary ? '已有的摘要：\n' + view.summary : '',
@@ -342,7 +384,7 @@ export class Agent extends EventEmitter {
       }
       const text = String(out.message.content || '').trim();
       if (!text) return { compacted: false, reason: '模型没有返回摘要' };
-      await this.session.append({ type: 'summary', content: text });
+      await this.session.append({ type: 'summary', content: text, from, ...(keepUser >= 0 ? { keepUser } : {}) });
       return { compacted: true, chars: text.length };
     } catch (err) {
       return { compacted: false, reason: err.message };
@@ -557,7 +599,7 @@ export class Agent extends EventEmitter {
     if (!contextTokens) {
       // 接口没给 usage（或还没调用过模型）：按当前要发出去的上下文估一个
       const view = buildMessages(events, { keepRounds: this.keepRounds });
-      contextTokens = estimateTokens([
+      contextTokens = this.estimate([
         { role: 'system', content: this.systemPrompt(view.summary) },
         ...view.messages,
       ]);

@@ -29,6 +29,9 @@ export const DEFAULTS = {
   filterOff: false, // 关掉工具结果的模型层过滤
   filterMinTokens: 2500, // 超过多少 token 才走模型层过滤
   filterMaxCalls: 2, // 每轮最多过滤几次
+  // 记忆：默认关。项目过程笔记本就够用，只有跨会话的长期事实才值得进索引；
+  // 而且索引嵌在 system prompt 里，写一次就把整段前缀缓存作废，代价正比于当时的上下文长度。
+  memoryOn: false,
   // 看图
   visionModel: '', // 空 = 沿用 .mini/vision 或内置默认
 };
@@ -87,6 +90,7 @@ function sanitize(input, base) {
     if (v != null) out[key] = v;
   }
   if ('filterOff' in input) out.filterOff = Boolean(input.filterOff);
+  if ('memoryOn' in input) out.memoryOn = Boolean(input.memoryOn);
   if (typeof input.visionModel === 'string') out.visionModel = input.visionModel.trim().slice(0, 120);
   return out;
 }
@@ -154,6 +158,13 @@ export function limits(miniDir) {
     sources.filterOff = 'env';
   } else {
     sources.filterOff = saved.filterOff ? 'file' : 'default';
+  }
+  const memEnv = String(env.MINI_MEMORY || '').trim().toLowerCase();
+  if (memEnv === 'on' || memEnv === 'off') {
+    out.memoryOn = memEnv === 'on';
+    sources.memoryOn = 'env';
+  } else {
+    sources.memoryOn = saved.memoryOn ? 'file' : 'default';
   }
   if (String(env.MINI_VISION_MODEL || '').trim()) {
     out.visionModel = String(env.MINI_VISION_MODEL).trim();

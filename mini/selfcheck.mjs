@@ -76,6 +76,22 @@ await b.startNew(); // 同一秒里另起一个会话，不能和历史会话共
 assert.notStrictEqual(a.notebookFile, b.notebookFile);
 ok('两个会话各有各的笔记本');
 
+// ── 4b. 记忆模块是独立开关，默认关 ────────────────────────────
+assert.strictEqual(a.memoryOn, false, '记忆默认应该是关的');
+assert.ok(!a.systemPrompt('').includes('长期记忆索引'), '关掉时不该有「长期记忆索引」这一段');
+assert.ok(!a.toolDefs.some((d) => d.function?.name === 'memory_write'), '关掉时 memory_write 不该发给接口');
+const finishDef = toolDefinitions.find((d) => d.function?.name === 'finish');
+assert.ok(!finishDef.function.parameters.properties.memory, 'finish 不该再有 memory 参数：写入只走 memory_write');
+ok('记忆默认关闭：不读索引、不给工具、finish 不自动写');
+
+// 打开开关走真实设置路径（.mini/settings.json → applySettings）
+await fs.mkdir(dirs.miniDir, { recursive: true });
+await fs.writeFile(path.join(dirs.miniDir, 'settings.json'), JSON.stringify({ memoryOn: true }), 'utf8');
+a.applySettings();
+assert.strictEqual(a.memoryOn, true);
+assert.ok(a.toolDefs.some((d) => d.function?.name === 'memory_write'), '打开后 memory_write 应重新发给接口');
+ok('记忆开关从设置文件生效，工具清单跟着变');
+
 // ── 5. 记忆：去重 + 稀缺上限 + topics 出路 ─────────────────────
 const mem1 = await appendEntries(dirs.memoryDir, ['用户要求所有出图提示词用英文写']);
 assert.deepStrictEqual([mem1.added, mem1.skipped], [1, 0]);

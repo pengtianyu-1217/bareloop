@@ -253,7 +253,7 @@ function history(a, limit) {
           return { kind: 'tool', name: names.get(ev.tool_call_id) || '工具', text: clip(ev.content, 1200) };
         }
         if (ev.type === 'goal_done')
-          return { kind: ev.partial ? 'notice' : 'done', text: String(ev.summary ?? '') };
+          return { kind: ev.partial ? 'partial' : 'done', text: String(ev.summary ?? '') };
         if (ev.type === 'summary') return { kind: 'notice', text: '（更早的对话已压缩成摘要）' };
         if (ev.type === 'model') return { kind: 'notice', text: '已切换到模型 ' + String(ev.model ?? '') };
         return null;

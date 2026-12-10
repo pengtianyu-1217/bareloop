@@ -38,7 +38,14 @@ function isRisky(name, args) {
 }
 // 到步数上限的收尾那一轮只留 finish：工具定义还在，模型不会把调用当正文吐出来，
 // 又只够得着收尾这一个动作。给 tool_choice:'none' 不行——网关会把 tools 整段剥掉（实测 prompt 少 2500 token）。
-const CLOSING_TOOLS = toolDefinitions.filter((d) => d.function?.name === 'finish');
+// 记忆关掉时这两个工具整条都不发：不发就不会调，也就不必在提示词里解释它们为什么不能用。
+const MEMORY_TOOLS = new Set(['memory_read', 'memory_write']);
+
+/** 当前设置下这一轮发给接口的工具定义。 */
+function toolsFor(memoryOn) {
+  if (memoryOn) return toolDefinitions;
+  return toolDefinitions.filter((d) => !MEMORY_TOOLS.has(d.function?.name));
+}
 // 上下文估算的安全系数。偏低有两处：tools schema 根本不在 messages 里（以前完全没算），
 // 以及按 4 字符 1 token 算代码和 JSON 偏乐观。
 // 实测校准（2026-12-10 那个会话的 50 步，每步拿本地估算和接口回的 usage.prompt 对）：
@@ -70,8 +77,15 @@ function sessionDirName(id) {
 
 // 这里只放一轮里不会变的内容：system prompt 是前缀的第一条消息，改一个字，
 // 服务端已经算好的 KV 缓存就整段作废（实测每轮首步的缓存命中会因为一行时间从 97% 掉到 0）。
-function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, notebookName, notebookExists, summary }) {
+function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, notebookName, notebookExists, memoryOn, summary }) {
   const notebookPath = notebookName ? path.join(notebookDir, notebookName) : notebookDir;
+  // 记忆关掉时这几处提到的工具都不发了，提示词里也不能留：说了却不给，模型会去硬调。
+  const riskyNames = memoryOn
+    ? 'shell、write_file、edit_file、notebook_write、notebook_append、memory_write'
+    : 'shell、write_file、edit_file、notebook_write、notebook_append';
+  const writeNames = memoryOn
+    ? 'write_file / edit_file / notebook_write / memory_write'
+    : 'write_file / edit_file / notebook_write';
   const lines = [
     '你是 mini agent：一个模型 + 一个循环 + 几个工具，运行在用户的终端里。',
     '',
@@ -81,7 +95,7 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '- 启动目录：' + cwd + '（会话文件、记忆和笔记本文件夹都在这里）',
     '- 工作区：' + workspaceDir + '，按日期分目录，日期下面再按会话分目录',
     '- 当天目录：' + workDir + '（本会话专用，shell 的当前目录；相对路径的写入都落在这里）',
-    '- 会改磁盘或跑命令的工具（shell、write_file、edit_file、notebook_write、notebook_append、memory_write）可能先等你点「允许」才执行，只读工具不用等。没被批准时不要原样重试，换个不需要批准的办法，或者直接说明卡在哪；拒绝不是出错。',
+    '- 会改磁盘或跑命令的工具（' + riskyNames + '）可能先等你点「允许」才执行，只读工具不用等。没被批准时不要原样重试，换个不需要批准的办法，或者直接说明卡在哪；拒绝不是出错。',
     '',
     '## 工具',
     '- shell：执行 PowerShell 命令。几条用 ; 串起来，或者把互不依赖的几条并列成多个 shell 调用——它们在同一步里依次跑完。',
@@ -100,8 +114,9 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '- read_doc / read_file 读长文档会分段：一段结尾会写“接着读用 offset=…”，要看后面的内容就带 offset 再读一次，别换别的办法绕。',
     '- read_file 的每一行都带行号（形如 12│代码），引用位置直接照抄那个行号，不要再为了核对行号去跑 grep。只有「某个名字出现在哪些文件里」才用 grep，它返回 文件:行号: 内容。',
     '- notebook_list / notebook_read / notebook_write / notebook_append：笔记本。read / write / append 不传 name 就是本会话这本；name 只给项目级笔记用。',
-    '- memory_read / memory_write：读写长期记忆（索引 MEMORY.md 和 topics/ 下的主题文件）。',
-    '- finish：宣布目标完成，并带上值得长期记住的事实。',
+    ...(memoryOn ? ['- memory_read / memory_write：读写长期记忆（索引 MEMORY.md 和 topics/ 下的主题文件）。'] : []),
+    '- finish：宣布目标完成。',
+    ...(memoryOn ? [] : ['- 记忆模块现在是关的：用户要你「记住」什么，就说明需要他在设置里打开记忆，或者让他自己写进笔记本。']),
     '',
     '## 工作区',
     '- 工作区按日期分子目录，每天一个，目录名是 YYYY-MM-DD。',
@@ -116,26 +131,29 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '- 记什么：已经定下来的决定和原因、用户给的约束、产物的路径、还不能删的中间结果、下一步要做的事。不要抄工具输出，也不要重复工作区里已经有的内容。',
     '- 会话历史会被压缩成几百字摘要，笔记不会——所以笔记本只放"压缩后会丢、接着做还要用"的那些。',
     '- 笔记不会自动进上下文，notebook_read 不传 name 就是读本会话这本。',
-    '',
-    '## 长期记忆（跨会话的稀缺资源）',
-    '- 记忆文件夹：' + memoryDir + '。索引 MEMORY.md 的内容已经在下面给出；细节在 topics/ 下，用 memory_read 读。',
-    '- 只有跨会话、跨项目都成立的事实才值得写进记忆：用户偏好、约定、踩过的坑、稳定的结论。',
-    '- 索引每次调用都会重发，有硬上限（40 条 / 2 KB）：细节放 topics/ 下的主题文件，索引里只留一行指针，形如「- 出图偏好 → topics/出图偏好.md」。',
-    '- 一次性的东西留在笔记本里，不要写进记忆。',
-    '- 写记忆的时机只有两个：调用 finish 时填 memory 参数；用户明确说"记住"某件事。已经记过的会被跳过并返回 skipped，不要换个说法再写一遍。',
-    '',
+    ...(memoryOn
+      ? [
+          '',
+          '## 长期记忆（跨会话的稀缺资源）',
+          '- 记忆文件夹：' + memoryDir + '。索引 MEMORY.md 的内容已经在下面给出；细节在 topics/ 下，用 memory_read 读。',
+          '- 只有跨会话、跨项目都成立的事实才值得写进记忆：用户偏好、约定、踩过的坑、稳定的结论。',
+          '- 索引每次调用都会重发，有硬上限（40 条 / 2 KB）：细节放 topics/ 下的主题文件，索引里只留一行指针，形如「- 出图偏好 → topics/出图偏好.md」。',
+          '- 一次性的东西留在笔记本里，不要写进记忆。',
+          "- 写记忆的时机只有一个：用户明确说\"记住\"某件事。没被要求就不要自己攒事实进索引——索引在 system prompt 里，改一次整段前缀缓存就作废，代价正比于当时的上下文长度。已经记过的会被跳过并返回 skipped，不要换个说法再写一遍。",
+          '',
+        ]
+      : []),
     '## 怎么做事',
     '- 聊天和讨论：直接回答，不调用工具，不写笔记本。',
     '- 需要动手的目标：想清楚要做什么，然后执行，直到目标达成，再调用 finish。',
     '- 能一步做完的事就一步做完，不要为了显得稳妥多跑一轮。',
-    '- 写入类操作（write_file / edit_file / notebook_write / memory_write）返回成功就是写好了：不要读回来确认，也不要用 shell 去验证文件是否存在。只有用户明确要求核对内容时才读回。',
+    '- 写入类操作（' + writeNames + '）返回成功就是写好了：不要读回来确认，也不要用 shell 去验证文件是否存在。只有用户明确要求核对内容时才读回。',
     '- 一个回合可以并列给多个 tool_call：只读工具真的并行跑；shell、写文件这类即使要按顺序，也在同一步里依次执行完，不算多一步。凡是互不依赖的，一次全给——一步一条纯属浪费。',
-    '- finish 的 summary 说清：做了什么、结果在哪里、哪些没做成；里面引用了网络结论就照上面的规矩带 [sN] 和「来源：」行。memory 填值得长期记住的事实，每条一句话；没有就传空数组。',
+    '- finish 的 summary 说清：做了什么、结果在哪里、哪些没做成；里面引用了网络结论就照上面的规矩带 [sN] 和「来源：」行。',
     '- 细节不确定时按合理假设继续，并把假设写进本会话笔记本；不要停下来问。',
     '- 回答用中文，简洁，先给结论。',
     '',
-    '## 长期记忆索引',
-    memoryIndex || '（空）',
+    ...(memoryOn ? ['', '## 长期记忆索引', memoryIndex || '（空）'] : []),
   ];
   if (summary) lines.push('', '## 此前对话摘要', summary);
   return lines.join('\n');
@@ -202,6 +220,11 @@ export class Agent extends EventEmitter {
     this.filterMaxCalls = s.filterMaxCalls;
     this.approvalTimeout = s.approvalTimeout * 1000; // 设置里是秒，定时器要毫秒
     this.nudgeAfterReadonly = s.nudgeAfterReadonly;
+    this.memoryOn = Boolean(s.memoryOn);
+    // 开关会改发给接口的 tools，估算和收尾工具都得跟着重算
+    this.toolDefs = toolsFor(this.memoryOn);
+    this.closingTools = this.toolDefs.filter((d) => d.function?.name === 'finish');
+    this._toolTokens = null;
     return s;
   }
 
@@ -211,7 +234,8 @@ export class Agent extends EventEmitter {
     // 会话可以绑在用户指定的文件夹上（新建时选的）；没指定就还是 workspace/日期/会话
     const pinned = String(this.session.meta?.workDir || '').trim();
     this.workDir = pinned || path.join(this.workspaceDir, this.day, sessionDirName(this.session.id));
-    this.memoryIndex = await readIndex(this.memoryDir);
+    // 记忆关掉就整段不碰：不读文件、不进提示词，索引里的内容也就不会让前缀缓存作废
+    this.memoryIndex = this.memoryOn ? await readIndex(this.memoryDir) : '';
     // 一会话一本：路径只由会话 id 决定，跨天续做还是同一本，不用模型自己猜目录名。
     this.notebookName = sessionStamp(this.session.id) + '.md';
     this.notebookFile = path.join(this.notebookDir, this.notebookName);
@@ -281,6 +305,7 @@ export class Agent extends EventEmitter {
       memoryIndex: this.memoryIndex,
       notebookName: this.notebookName,
       notebookExists: this.notebookExists,
+      memoryOn: this.memoryOn,
       summary,
     });
   }
@@ -290,7 +315,7 @@ export class Agent extends EventEmitter {
    * 工具 schema 每步都发给接口，但它不在 messages 里，以前完全没算进去。
    */
   estimate(messages) {
-    if (this._toolTokens == null) this._toolTokens = estimateText(JSON.stringify(toolDefinitions));
+    if (this._toolTokens == null) this._toolTokens = estimateText(JSON.stringify(this.toolDefs || toolDefinitions));
     return Math.ceil((estimateTokens(messages) + this._toolTokens) * TOKEN_SAFETY);
   }
 
@@ -552,7 +577,7 @@ export class Agent extends EventEmitter {
   /** 用户明确说"记住"的东西，直接进索引。 */
   async remember(text) {
     const result = await appendEntries(this.memoryDir, [text]);
-    if (result.added) this.memoryIndex = await readIndex(this.memoryDir);
+    if (result.added && this.memoryOn) this.memoryIndex = await readIndex(this.memoryDir);
     return result;
   }
 
@@ -671,7 +696,7 @@ export class Agent extends EventEmitter {
         const out = await streamChat({
           config: this.config,
           messages,
-          tools: closing ? CLOSING_TOOLS : toolDefinitions,
+          tools: closing ? this.closingTools : this.toolDefs,
           signal,
           onDelta: (d) => this.emit('delta', d),
           onRetry: (info) =>
@@ -732,7 +757,6 @@ export class Agent extends EventEmitter {
         }
 
         let summary = null;
-        let memory = [];
         // 先解析参数，再决定这一批调用并行还是按顺序跑
         const prepared = calls.map((call) => {
           const name = call.function?.name || '(未知工具)';
@@ -752,7 +776,6 @@ export class Agent extends EventEmitter {
           if (name === 'finish' && parsed) {
             this.emit('tool', { name, args });
             summary = String(args.summary ?? '');
-            memory = Array.isArray(args.memory) ? args.memory : [];
             await this.session.append({ type: 'tool', tool_call_id: call.id, content: '已记录完成。' });
             return { finish: true };
           }
@@ -820,10 +843,10 @@ export class Agent extends EventEmitter {
         }
 
         if (summary !== null) {
-          const memoryResult = await appendEntries(this.memoryDir, memory);
-          if (memoryResult.added) this.memoryIndex = await readIndex(this.memoryDir);
+          // 记忆不再自动写：只有用户明确说「记住」时才通过 memory_write 写一条。
+          // 自动写等于在轮末动 system prompt 里的索引，会把整段前缀缓存作废，代价正比于当时的上下文长度。
           await this.session.append({ type: 'goal_done', summary });
-          this.emit('end', { done: true, summary, memory: memoryResult, limited: closing });
+          this.emit('end', { done: true, summary, limited: closing });
           return;
         }
         if (signal?.aborted) {

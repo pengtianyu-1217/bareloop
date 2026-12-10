@@ -200,6 +200,25 @@
   .done .tag { font-family: var(--font-mono); font-size: 10px; letter-spacing: .16em; text-transform: uppercase; color: var(--accent); display: block; margin-bottom: 5px; }
   .notice { font-family: var(--font-mono); font-size: 11.5px; color: var(--soft); }
   .notice.bad { color: var(--bad); }
+
+  /* 一轮：提问 + 过程（展示完就折叠）+ 结果（始终可见） */
+  .round { display: flex; flex-direction: column; gap: 14px; }
+  .round-after { display: flex; flex-direction: column; gap: 10px; }
+  .round-after:empty { display: none; }
+  .proc { display: flex; flex-direction: column; gap: 9px; }
+  .proc-head {
+    display: flex; gap: 8px; align-items: baseline; cursor: pointer; user-select: none;
+    font-family: var(--font-mono); font-size: 11px; color: var(--soft); padding: 1px 0;
+  }
+  .proc-head:hover { color: var(--muted); }
+  .proc-head .p-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--soft); flex: none; transform: translateY(-1px); }
+  .proc-head .p-meta { opacity: .75; }
+  .proc-head .p-toggle { margin-left: auto; opacity: 0; transition: opacity .15s; }
+  .proc-head:hover .p-toggle, .proc.closed .proc-head .p-toggle { opacity: .8; }
+  .proc-body { display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+  .proc-body .tool-out { margin-top: -5px; }
+  .proc.closed .proc-body { display: none; }
+  .proc.closed .proc-head .p-dot { background: var(--wash-5); }
   .composer { flex: none; border-top: 1px solid var(--rule); background: var(--paper); padding: 10px 0 calc(12px + env(safe-area-inset-bottom)); }
   body.dropping .composer { background: var(--accent-tint); box-shadow: inset 0 0 0 2px var(--accent-line); }
   .box {
@@ -553,6 +572,7 @@
         <label class="cfg-row"><span>工具结果过滤</span><select id="set-filter"><option value="on">开</option><option value="off">关</option></select></label>
         <label class="cfg-row"><span>过滤阈值（token）</span><input id="set-filter-min" type="number" min="200" max="200000" step="100" inputmode="numeric"></label>
         <label class="cfg-row"><span>每轮最多过滤几次</span><input id="set-filter-calls" type="number" min="0" max="10" inputmode="numeric"></label>
+        <label class="cfg-row"><span>记忆模块</span><select id="set-memory"><option value="on">开</option><option value="off">关</option></select></label>
       </div>
       <label class="cfg-row"><span>看图模型（留空用内置默认）</span><input id="set-vision" type="text" spellcheck="false" placeholder="deepseek/deepseek-v4-flash-vision-exp"></label>
       <div class="env-note" id="set-env-note" hidden></div>
@@ -655,6 +675,7 @@
 
   var cur = null;
   var curThink = null;
+  var curRound = null;
   var lastTool = null;
   var stick = true;
   var frame = 0;
@@ -715,10 +736,76 @@
   // ── 渲染 ──────────────────────────────────────────────────
   function node(tag, cls) { var n = document.createElement(tag); if (cls) n.className = cls; return n; }
 
+  // ── 一轮的骨架 ────────────────────────────────────────────
+  // 一轮 = 提问 + 过程（思考/工具/中间回复，展示完折叠）+ 结果（最终回答，始终可见）
+  function beginRound() {
+    if (curRound) collapseRound();
+    var box = node('div', 'round');
+    var proc = node('div', 'proc');
+    var head = node('div', 'proc-head');
+    var label = node('span', 'p-label');
+    var meta = node('span', 'p-meta');
+    var toggle = node('span', 'p-toggle');
+    label.textContent = '过程';
+    toggle.textContent = '收起';
+    head.appendChild(node('span', 'p-dot'));
+    head.appendChild(label);
+    head.appendChild(meta);
+    head.appendChild(toggle);
+    var body = node('div', 'proc-body');
+    proc.appendChild(head);
+    proc.appendChild(body);
+    var after = node('div', 'round-after');
+    box.appendChild(proc);
+    box.appendChild(after);
+    head.addEventListener('click', function () {
+      if (proc.hidden) return;
+      var closed = proc.classList.toggle('closed');
+      toggle.textContent = closed ? '展开' : '收起';
+      toBottom();
+    });
+    log.appendChild(box);
+    curRound = { box: box, proc: proc, meta: meta, toggle: toggle, body: body, after: after };
+    return curRound;
+  }
+
+  function procTarget() { return curRound ? curRound.body : log; }
+  function afterTarget() { return curRound ? curRound.after : log; }
+
+  // 收起来：过程只剩一行摘要，回答留在折叠区外面
+  function collapseRound() {
+    var r = curRound;
+    if (!r) return;
+    curRound = null;
+    if (!r.body.childNodes.length) { r.proc.hidden = true; return; }
+    var tools = r.body.querySelectorAll('.tool').length;
+    var chars = 0;
+    Array.prototype.forEach.call(r.body.querySelectorAll('.think'), function (t) {
+      var num = t.querySelector('.t-n');
+      chars += parseInt((num && num.textContent) || '0', 10) || 0;
+    });
+    var parts = [];
+    if (tools) parts.push(tools + ' 次工具');
+    if (chars) parts.push(chars + ' 字思考');
+    r.meta.textContent = parts.length ? parts.join(' · ') : '已收起';
+    r.proc.classList.add('closed');
+    r.toggle.textContent = '展开';
+    toBottom();
+  }
+
+  // 没有「完成」的那轮，最后一条回复就是结果：抬到折叠区外面，别跟着被收起来
+  function liftLastAssistant() {
+    if (!curRound) return;
+    var last = curRound.body.lastElementChild;
+    if (!last || !last.classList.contains('msg') || !last.classList.contains('assistant')) return;
+    curRound.after.appendChild(last);
+  }
+
   function addUser(text) {
     var n = node('div', 'msg user');
     n.textContent = text;
-    log.appendChild(n);
+    if (curRound) curRound.box.insertBefore(n, curRound.proc);
+    else log.appendChild(n);
     toBottom();
   }
 
@@ -726,7 +813,7 @@
     var wrap = node('div', 'msg assistant');
     var body = node('div', 'md');
     wrap.appendChild(body);
-    log.appendChild(wrap);
+    procTarget().appendChild(wrap);
     cur = { body: body, text: '' };
     return cur;
   }
@@ -776,7 +863,7 @@
       toggle.textContent = closed ? '展开' : '收起';
       toBottom();
     });
-    log.appendChild(wrap);
+    procTarget().appendChild(wrap);
     var t = { wrap: wrap, body: body, num: num, toggle: toggle, text: text || '' };
     setThinkText(t, t.text);
     toBottom();
@@ -823,8 +910,9 @@
       out.hidden = !out.hidden;
       row.classList.toggle('open', !out.hidden);
     });
-    log.appendChild(row);
-    log.appendChild(out);
+    var box = procTarget();
+    box.appendChild(row);
+    box.appendChild(out);
     lastTool = { row: row, out: out, meta: meta, text: '' };
     toBottom();
     return lastTool;
@@ -846,14 +934,15 @@
     body.innerHTML = md(text);
     n.appendChild(tag);
     n.appendChild(body);
-    log.appendChild(n);
+    afterTarget().appendChild(n);
     toBottom();
   }
 
-  function addNotice(text, bad) {
+  // outer=true 的提示属于这一轮的结果，折叠过程时留在外面
+  function addNotice(text, bad, outer) {
     var n = node('div', 'notice' + (bad ? ' bad' : ''));
     n.textContent = text;
-    log.appendChild(n);
+    (outer ? afterTarget() : procTarget()).appendChild(n);
     toBottom();
   }
 
@@ -1034,8 +1123,15 @@
   // ── 历史 ──────────────────────────────────────────────────
   function renderRounds(rounds) {
     log.innerHTML = '';
+    curRound = null;
+    cur = null;
+    curThink = null;
+    lastTool = null;
     if (!rounds || !rounds.length) return;
+    // 历史轮一律默认折叠：过程收起来，回答留在外面
     rounds.forEach(function (round) {
+      beginRound();
+      var hasDone = false;
       round.forEach(function (item) {
         if (item.kind === 'reasoning') addThink(item.text, false);
         else if (item.kind === 'user') addUser(item.text);
@@ -1044,16 +1140,22 @@
           var body = node('div', 'md');
           body.innerHTML = md(item.text);
           wrap.appendChild(body);
-          log.appendChild(wrap);
+          procTarget().appendChild(wrap);
         } else if (item.kind === 'tool') {
           addTool(item.name, '');
           setToolOut(item.text, null, '');
         } else if (item.kind === 'done') {
           addDone(item.text);
+          hasDone = true;
+        } else if (item.kind === 'partial') {
+          addNotice(item.text, false, true);
+          hasDone = true;
         } else if (item.kind === 'notice') {
           addNotice(item.text, false);
         }
       });
+      if (!hasDone) liftLastAssistant();
+      collapseRound();
     });
     stick = true;
     toBottom();
@@ -1078,6 +1180,7 @@
         closeThink();
         closeAssistant();
         lastTool = null;
+        beginRound();
         addUser(m.text);
         setRunning(true);
         setStatus('思考中', true);
@@ -1133,21 +1236,25 @@
         setRunning(false);
         setStatus('就绪', false);
         if (m.done && m.summary) addDone(m.summary);
-        if (m.limited) addNotice('已到步数上限，需要的话让它继续');
-        if (m.memory) addNotice('记忆 +' + m.memory + ' 条' + (m.memorySkipped ? '（跳过重复 ' + m.memorySkipped + ' 条）' : ''));
-        else if (m.memorySkipped) addNotice('记忆已记过这 ' + m.memorySkipped + ' 条，没重复写');
+        else liftLastAssistant();
+        if (m.limited) addNotice('已到步数上限，需要的话让它继续', false, true);
+        if (m.memory) addNotice('记忆 +' + m.memory + ' 条' + (m.memorySkipped ? '（跳过重复 ' + m.memorySkipped + ' 条）' : ''), false, true);
+        else if (m.memorySkipped) addNotice('记忆已记过这 ' + m.memorySkipped + ' 条，没重复写', false, true);
+        collapseRound();
         break;
       case 'aborted':
         closeThink();
         setRunning(false);
         setStatus('就绪', false);
-        addNotice('已中断');
+        addNotice('已中断', false, true);
+        collapseRound();
         break;
       case 'error':
         closeThink();
         setRunning(false);
         setStatus('出错', false);
-        addNotice('出错：' + m.message, true);
+        addNotice('出错：' + m.message, true, true);
+        collapseRound();
         break;
       case 'run-end':
         applyState(m.state);
@@ -1841,6 +1948,7 @@
       if (v !== '') out[pair[1]] = v;
     });
     out.filterOff = $('set-filter').value === 'off';
+    out.memoryOn = $('set-memory').value === 'on';
     out.visionModel = $('set-vision').value.trim();
     return out;
   }
@@ -1852,6 +1960,7 @@
       $(pair[0]).value = s[pair[1]] == null ? '' : s[pair[1]];
     });
     $('set-filter').value = s.filterOff ? 'off' : 'on';
+    $('set-memory').value = s.memoryOn ? 'on' : 'off';
     $('set-vision').value = s.visionModel || '';
     $('set-vision').placeholder = (settingsNow.vision && settingsNow.vision.effective) || '';
 

@@ -102,13 +102,14 @@ agent.on('approve', (info) =>
   })
 );
 agent.on('approval-mode', (mode) => emit({ type: 'approval-mode', mode }));
-agent.on('end', ({ done, summary, limited, memory }) =>
+agent.on('end', ({ done, summary, limited, auto, memory }) =>
   emit({
     type: 'end',
     run: runId(),
     done: Boolean(done),
     summary: String(summary || ''),
     limited: Boolean(limited),
+    auto: Boolean(auto),
     memory: memory && memory.added ? memory.added : 0,
   })
 );
@@ -172,7 +173,8 @@ function history(limit) {
         if (ev.type === 'tool') {
           return { kind: 'tool', name: names.get(ev.tool_call_id) || '工具', text: clip(ev.content, 1200) };
         }
-        if (ev.type === 'goal_done') return { kind: 'done', text: String(ev.summary ?? '') };
+        if (ev.type === 'goal_done')
+          return { kind: ev.partial ? 'notice' : 'done', text: String(ev.summary ?? '') };
         if (ev.type === 'summary') return { kind: 'notice', text: '（更早的对话已压缩成摘要）' };
         if (ev.type === 'model') return { kind: 'notice', text: '已切换到模型 ' + String(ev.model ?? '') };
         return null;

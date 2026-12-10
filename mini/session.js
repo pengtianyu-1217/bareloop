@@ -297,12 +297,19 @@ export function repair(messages) {
   return out;
 }
 
+/** 粗算一段文本的 token：中日韩字符算 1 个，其余按 4 个字符 1 个。 */
+export function estimateText(text) {
+  let n = 0;
+  for (const ch of String(text ?? '')) n += /[\u3400-\u9fff\uff00-\uffef]/.test(ch) ? 1 : 0.25;
+  return Math.ceil(n);
+}
+
 /** 粗略估算 token：中日韩字符算 1 个，其余按 4 个字符 1 个算。 */
 export function estimateTokens(messages) {
   let n = 0;
   for (const m of messages) {
-    const text = String(m.content || '') + (m.tool_calls ? JSON.stringify(m.tool_calls) : '');
-    for (const ch of text) n += /[\u3400-\u9fff\uff00-\uffef]/.test(ch) ? 1 : 0.25;
+    n += estimateText(m.content);
+    if (m.tool_calls) n += estimateText(JSON.stringify(m.tool_calls));
   }
-  return Math.ceil(n);
+  return n;
 }

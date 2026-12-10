@@ -9,7 +9,7 @@ import { INDEX_NAME, overLimit } from './memory.js';
 import { exists, oneLine } from './util.js';
 
 const MAX_TEXT = 12_000; // 交给模型的最大字符数
-const DOC_PAGE = 11_000; // read_doc 一段的默认长度：给结尾的分段提示留余量，别撞上 agent 的 12000 落盘线
+const DOC_PAGE = 12_000; // read_file / read_doc 一段的默认长度，与工具说明里的 12000 对齐
 const MAX_CAPTURE = 200_000; // 单次命令最多保留的字符数
 const DEFAULT_TIMEOUT = 180_000;
 const MAX_TIMEOUT = 900_000;
@@ -155,7 +155,7 @@ export const toolDefinitions = [
     function: {
       name: 'shell',
       description:
-        '在本机 PowerShell 5.1 里执行命令，返回退出码和输出。当前目录是工作区里当天的目录。几条互不依赖的命令可以并列成多个 shell 调用一起给，它们会在同一步里依次跑完，不用一步一条。改文件用 edit_file，不要用 Add-Content / Set-Content。抓网页正文用 fetch_url，不要用 Invoke-WebRequest——PowerShell 5.1 会按错编码解码，中文全变乱码。',
+        '在本机 PowerShell 5.1 里执行命令，返回退出码和输出。当前目录是工作区里当天的目录。几条互不依赖的命令可以并列成多个 shell 调用一起给，它们会在同一步里依次跑完，不用一步一条。改文件用 edit_file，不要用 Add-Content / Set-Content。抓网页正文用 fetch_url，不要用 Invoke-WebRequest——PowerShell 5.1 会按错编码解码，中文全变乱码。要跑 JS 不要用 node -e：PowerShell 会先吃掉里面的引号，脚本十有八九解析失败，写成 .mjs 文件再 node 跑。',
       parameters: {
         type: 'object',
         properties: {
@@ -170,13 +170,13 @@ export const toolDefinitions = [
     type: 'function',
     function: {
       name: 'read_file',
-      description: '读取任意文本文件的内容。相对路径依次在当天目录、工作区、启动目录里找。',
+      description: '读取任意文本文件的内容，每行都带行号（形如 12│代码），引用位置直接用它。相对路径依次在当天目录、工作区、启动目录里找。',
       parameters: {
         type: 'object',
         properties: {
           path: str('文件路径。相对路径依次在当天目录、工作区、启动目录里找；绝对路径按原样使用。'),
           offset: { type: 'integer', description: '可选，从第几个字符开始读（0 起）。读长文件时用上一次结尾提示的数值。' },
-          length: { type: 'integer', description: '可选，这一段的字符数，默认 12000，最少 500。' },
+          length: { type: 'integer', description: '可选，这一段的字符数，默认 12000，最少 500，上限 40000。要一次读完就按文件大小给足。' },
         },
         required: ['path'],
       },
@@ -187,7 +187,7 @@ export const toolDefinitions = [
     function: {
       name: 'grep',
       description:
-        '在目录里按正则找文本，返回 文件:行号: 内容。默认跳过隐藏文件、node_modules/.git/dist 这类目录和二进制文件。找代码、找配置、找报错原文用它——比 shell 里 Select-String 稳（没有编码问题），也比把整个文件读进来省上下文。',
+        '在目录（也可以直接给一个文件）里按正则找文本，返回 文件:行号: 内容。默认跳过隐藏文件、node_modules/.git/dist 这类目录和二进制文件。找代码、找配置、找报错原文用它——比 shell 里 Select-String 稳（没有编码问题），也比把整个文件读进来省上下文。',
       parameters: {
         type: 'object',
         properties: {
@@ -626,20 +626,58 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
       if (await exists(inLaunch)) return inLaunch;
       return inDay;
     };
-    // 按 offset/length 取一段；默认一段 DOC_PAGE 字符，给结尾的分段提示留余量，别撞上 agent 的 12000 落盘线。
-    const paged = (text, args) => {
+    // 按 offset/length 取一段；默认一段 DOC_PAGE 字符。结尾的分段提示算在这一段里面，
+    // 免得模型按 length 要多少就多得几十字，误判还要不要再读一次。
+    // numbered：每行前缀「行号│」。引用行号是读文件的常见需求，让工具直接给出来，
+    // 模型就不必再花一次 grep 去核对位置（实测一次评审任务里 16 次 grep 全是干这个）。
+    const paged = (text, args, { numbered = false } = {}) => {
       const total = text.length;
       const from = Math.min(Math.max(Math.trunc(Number(args.offset)) || 0, 0), Math.max(0, total - 1));
       const size = Math.min(Math.max(Math.trunc(Number(args.length)) || DOC_PAGE, 500), 40000);
-      const to = Math.min(from + size, total);
-      const tail =
-        to < total
-          ? '\n\n…（全文 ' + total + ' 字符，这一段是第 ' + (from + 1) + '–' + to + ' 字符；接着读用 offset=' + to + '）'
-          : from > 0
-            ? '\n\n…（全文 ' + total + ' 字符，已读完）'
-            : '';
-      const span = from > 0 || to < total ? '（' + (from + 1) + '–' + to + '）' : '';
-      return { body: text.slice(from, to) + tail, meta: total + ' 字符' + span };
+      const countLines = (upto) => {
+        let n = 1;
+        for (let i = 0; i < upto; i++) if (text.charCodeAt(i) === 10) n++;
+        return n;
+      };
+      const totalLines = numbered ? countLines(total) : 0;
+      const startLine = numbered ? countLines(from) : 0;
+      const decorate = (chunk, line) => {
+        if (!numbered) return chunk;
+        // 切在行尾时段末会多出一个空元素，那不是新的一行，不能给它编号
+        const endsNl = chunk.endsWith('\n');
+        const rows = chunk.split('\n');
+        if (endsNl) rows.pop();
+        let n = line;
+        return rows.map((l) => n++ + '│' + l).join('\n') + (endsNl ? '\n' : '');
+      };
+      // 读完也要给个标记：模型看不到 meta 里的总长度，没标记它会为了确认再读一遍。
+      const makeTail = (end) => {
+        if (end >= total) return '\n\n…（全文 ' + (numbered ? total + ' 字符 / ' + totalLines + ' 行' : total + ' 字符') + '，已读完）';
+        const all = numbered ? total + ' 字符 / ' + totalLines + ' 行' : total + ' 字符';
+        const where = numbered
+          ? '第 ' + startLine + '–' + countLines(Math.max(from, end - 1)) + ' 行（字符 ' + (from + 1) + '–' + end + '）'
+          : '第 ' + (from + 1) + '–' + end + ' 字符';
+        return '\n\n…（全文 ' + all + '，这一段是' + where + '；接着读用 offset=' + end + '）';
+      };
+      // 带行号时分段要切在行尾：切在行中间会让同一行在两页各出现一次，引用行号就错了
+      const align = (pos) => {
+        if (!numbered || pos >= total || pos <= from) return pos;
+        if (text.charCodeAt(pos - 1) === 10) return pos;
+        const nl = text.lastIndexOf('\n', pos - 1);
+        return nl >= from ? nl + 1 : pos;
+      };
+      let to = align(Math.min(from + size, total));
+      let tail = makeTail(to);
+      let body = decorate(text.slice(from, to), startLine);
+      // 行号前缀会让这一段变长：按实际长度收缩，保证返回不超过模型要的 length
+      for (let guard = 0; guard < 4 && to < total && body.length + tail.length > size; guard++) {
+        to = align(Math.max(from + 1, to - Math.max(200, body.length + tail.length - size + 40)));
+        tail = makeTail(to);
+        body = decorate(text.slice(from, to), startLine);
+      }
+      const span = from > 0 || to < total ? '（' + (from + 1) + '–' + to + ' 字符）' : '';
+      const meta = (numbered ? total + ' 字符 / ' + totalLines + ' 行' : total + ' 字符') + span;
+      return { body: body + tail, meta };
     };
     switch (name) {
       case 'shell': {
@@ -675,7 +713,7 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         try {
           const text = await fs.readFile(file, 'utf8');
           if (!text) return { ok: true, text: '（文件为空）', meta: '0 字符' };
-          const page = paged(text, args);
+          const page = paged(text, args, { numbered: true });
           return { ok: true, text: page.body, meta: page.meta };
         } catch (err) {
           return { ok: false, text: '读取失败：' + err.message, meta: '失败' };
@@ -982,14 +1020,20 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         } catch {
           re = new RegExp(raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags); // 写坏的正则当字面量找
         }
-        const root = await resolveRead(String(args.path ?? '.'));
-        if (!(await exists(root))) return { ok: false, text: '目录不存在：' + root, meta: '不存在' };
-        const only = args.glob ? globToRegExp(args.glob) : null;
+        const target = await resolveRead(String(args.path ?? '.'));
+        if (!(await exists(target))) return { ok: false, text: '路径不存在：' + target, meta: '不存在' };
+        // path 指到一个文件就只搜这一个：以前把文件当目录去走，扫 0 个文件，白跑一步
+        const stat = await fs.stat(target).catch(() => null);
+        const single = stat?.isFile() ? target : null;
+        const root = target;
+        const only = !single && args.glob ? globToRegExp(args.glob) : null;
         const limit = Math.min(Math.max(Math.trunc(Number(args.limit)) || GREP_LIMIT, 1), 300);
         const around = Math.min(Math.max(Math.trunc(Number(args.context)) || 0, 0), 3);
         const hits = [];
         let scanned = 0;
-        const { files } = await walkFiles(root, { signal });
+        const { files } = single
+          ? { files: [{ abs: single, rel: path.basename(single), size: stat.size, mtime: 0 }] }
+          : await walkFiles(root, { signal });
         for (const f of files) {
           if (signal?.aborted || hits.length >= limit) break;
           if (only && !only.test(f.rel)) continue;

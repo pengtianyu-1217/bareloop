@@ -101,13 +101,18 @@ export async function startRepl({ input = process.stdin, output = process.stdout
       write(chalk.dim('    允许执行吗？(y/N) '));
     }
   });
-  agent.on('end', ({ done, summary, limited, memory }) => {
+  agent.on('end', ({ done, summary, limited, auto, memory }) => {
     spin.stop();
     if (!done) {
       if (limited) write(chalk.yellow('  已到步数上限（' + agent.maxSteps + '），需要的话让我继续。\n\n'));
+      if (summary) {
+        write(chalk.yellow('  ⚠ 没走 finish，先交出已有结果：') + '\n\n');
+        renderer.reset(); renderer.push(summary + '\n'); renderer.flush();
+      }
+      write('\n');
       return;
     }
-    write('\n' + chalk.green('  ✔ 完成') + '\n');
+    write('\n' + chalk.green(auto ? '  ✔ 完成（没走 finish，最后一段正文当结论）' : '  ✔ 完成') + '\n');
     renderer.reset(); renderer.push(summary + '\n'); renderer.flush();
     if (limited) write(chalk.yellow('    已到步数上限（' + agent.maxSteps + '），这只是它交出的阶段结果\n'));
     if (memory && memory.added) write(chalk.dim('    记忆 +' + memory.added + ' 条\n'));

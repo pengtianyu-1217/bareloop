@@ -569,6 +569,8 @@
         <label class="cfg-row"><span>压缩线（token）</span><input id="set-compact" type="number" min="4000" max="1000000" step="1000" inputmode="numeric"></label>
         <label class="cfg-row"><span>压缩后保留轮数</span><input id="set-keep" type="number" min="1" max="50" inputmode="numeric"></label>
         <label class="cfg-row"><span>只读几步后催落盘</span><input id="set-nudge" type="number" min="1" max="100" inputmode="numeric"></label>
+        <label class="cfg-row"><span>几步没产物就催判断</span><input id="set-checkpoint" type="number" min="3" max="200" inputmode="numeric"></label>
+        <label class="cfg-row"><span>同一动作最多重复</span><input id="set-repeat" type="number" min="2" max="20" inputmode="numeric"></label>
         <label class="cfg-row"><span>工具结果过滤</span><select id="set-filter"><option value="on">开</option><option value="off">关</option></select></label>
         <label class="cfg-row"><span>过滤阈值（token）</span><input id="set-filter-min" type="number" min="200" max="200000" step="100" inputmode="numeric"></label>
         <label class="cfg-row"><span>每轮最多过滤几次</span><input id="set-filter-calls" type="number" min="0" max="10" inputmode="numeric"></label>
@@ -1937,6 +1939,8 @@
     ['set-compact', 'compactTokens'],
     ['set-keep', 'keepRounds'],
     ['set-nudge', 'nudgeAfterReadonly'],
+    ['set-checkpoint', 'checkpointSteps'],
+    ['set-repeat', 'repeatLimit'],
     ['set-filter-min', 'filterMinTokens'],
     ['set-filter-calls', 'filterMaxCalls']
   ];

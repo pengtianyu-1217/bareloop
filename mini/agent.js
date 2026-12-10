@@ -55,6 +55,9 @@ function toolsFor(memoryOn) {
 const TOKEN_SAFETY = 1.15;
 // 会落盘的工具：用来判断一轮里到底有没有产出
 const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'notebook_write', 'notebook_append']);
+// 「有进展」只认真正落下的产物。笔记本不算：实测那条 notebook_append 正好把 20 步的
+// 原地打转洗成了「有产物」，用户还是什么都没拿到，收口门槛被自己绕过去了。
+const PROGRESS_TOOLS = new Set(['write_file', 'edit_file']);
 // 连续这么多步只有只读、且还没有任何产物，就明确要求它先落盘，别一直读到撞上限
 
 /** 一次请求的花费；单价按 元/百万 token。 */
@@ -77,7 +80,7 @@ function sessionDirName(id) {
 
 // 这里只放一轮里不会变的内容：system prompt 是前缀的第一条消息，改一个字，
 // 服务端已经算好的 KV 缓存就整段作废（实测每轮首步的缓存命中会因为一行时间从 97% 掉到 0）。
-function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, notebookName, notebookExists, memoryOn, summary }) {
+function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, notebookName, notebookExists, memoryOn, checkpointSteps, repeatLimit, summary }) {
   const notebookPath = notebookName ? path.join(notebookDir, notebookName) : notebookDir;
   // 记忆关掉时这几处提到的工具都不发了，提示词里也不能留：说了却不给，模型会去硬调。
   const riskyNames = memoryOn
@@ -146,6 +149,7 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '## 怎么做事',
     '- 聊天和讨论：直接回答，不调用工具，不写笔记本。',
     '- 需要动手的目标：想清楚要做什么，然后执行，直到目标达成，再调用 finish。',
+    '- 探索有预算：连续 ' + checkpointSteps + ' 步没有产物，就会被要求先给判断（已排除了什么、还剩几条路、能不能做成），不许继续收集同一批证据；同一个动作原样最多重复 ' + repeatLimit + ' 次。预算翻倍只准收尾。',
     '- 能一步做完的事就一步做完，不要为了显得稳妥多跑一轮。',
     '- 写入类操作（' + writeNames + '）返回成功就是写好了：不要读回来确认，也不要用 shell 去验证文件是否存在。只有用户明确要求核对内容时才读回。',
     '- 一个回合可以并列给多个 tool_call：只读工具真的并行跑；shell、写文件这类即使要按顺序，也在同一步里依次执行完，不算多一步。凡是互不依赖的，一次全给——一步一条纯属浪费。',
@@ -220,6 +224,8 @@ export class Agent extends EventEmitter {
     this.filterMaxCalls = s.filterMaxCalls;
     this.approvalTimeout = s.approvalTimeout * 1000; // 设置里是秒，定时器要毫秒
     this.nudgeAfterReadonly = s.nudgeAfterReadonly;
+    this.checkpointSteps = s.checkpointSteps;
+    this.repeatLimit = s.repeatLimit;
     this.memoryOn = Boolean(s.memoryOn);
     // 开关会改发给接口的 tools，估算和收尾工具都得跟着重算
     this.toolDefs = toolsFor(this.memoryOn);
@@ -306,6 +312,8 @@ export class Agent extends EventEmitter {
       notebookName: this.notebookName,
       notebookExists: this.notebookExists,
       memoryOn: this.memoryOn,
+      checkpointSteps: this.checkpointSteps,
+      repeatLimit: this.repeatLimit,
       summary,
     });
   }
@@ -684,13 +692,31 @@ export class Agent extends EventEmitter {
     let readonlyStreak = 0;
     let noFinishRetry = 0;
     this.pendingNudge = null;
+    // 收敛账：连续几步没有产物、同一个动作原样跑了几次。
+    // 只盯只读工具会漏掉 shell——排查时几乎每步都在跑命令，正好是最容易原地打转的形态：
+    // 2026-12-10 那个网络会话 20 步、0 产物，用户等了 6 分半才换来一句汇报。
+    let exploreStreak = 0;
+    let decisionAsked = 0;
+    let decisionPending = false;
+    let forceClosing = false;
+    const seen = new Map();
+    const nudge = (text) => {
+      this.pendingNudge = this.pendingNudge ? this.pendingNudge + '\n\n' + text : text;
+    };
     await this.session.append({ type: 'user', content: text });
 
     try {
       // 多一轮：最后一步只留 finish，让它把做到哪、卡在哪交代清楚，别撞了上限就白跑
       for (let n = 0; n <= this.maxSteps; n++) {
-        const closing = n === this.maxSteps;
-        if (closing) this.emit('notice', '已到步数上限（' + this.maxSteps + '），这一轮只让它收尾');
+        const closing = forceClosing || n === this.maxSteps;
+        if (closing) {
+          this.emit(
+            'notice',
+            forceClosing && n < this.maxSteps
+              ? '探索预算用完了，这一轮只让它收尾'
+              : '已到步数上限（' + this.maxSteps + '），这一轮只让它收尾'
+          );
+        }
         const messages = await this.context({ signal });
         this.emit('thinking');
         const out = await streamChat({
@@ -726,6 +752,14 @@ export class Agent extends EventEmitter {
             this.emit('end', { done: false, limited: closing });
             return;
           }
+          // 决策点要的是判断，不是文件：只回正文也算交差，不再逼它落盘
+          if (decisionPending) {
+            const decided = said || '（决策点没有给出文字，先把这一段留作阶段结果）';
+            await this.session.append({ type: 'goal_done', summary: decided, auto: true, partial: true });
+            this.emit('end', { done: false, summary: decided, auto: true, partial: true, limited: closing });
+            return;
+          }
+
           // 已经落了产物：最后这段正文就是结论，不用死等它调 finish
           if (writesDone > 0) {
             const text = said || '（这一轮有产物，但没有写结论文本）';
@@ -840,6 +874,47 @@ export class Agent extends EventEmitter {
           this.emit('notice', '连续 ' + this.nudgeAfterReadonly + ' 步只有读取、还没有产物，要求它先落盘');
           this.pendingNudge =
             '已经连续 ' + this.nudgeAfterReadonly + ' 步只读、还没有写出任何文件。现在就把已有结论写成骨架文件（write_file），之后用 edit_file 逐段补充；不要再继续只读收集。';
+        }
+
+        // ── 收敛账 ────────────────────────────────────────────
+        // 有落盘就算有进展；没有落盘就记一步探索。shell 也算，排查就是靠 shell 原地打转的
+        const stepProgressed = prepared.some((p) => PROGRESS_TOOLS.has(p.name));
+        if (stepProgressed) {
+          exploreStreak = 0;
+          decisionAsked = 0;
+          decisionPending = false;
+        } else {
+          exploreStreak += 1;
+        }
+
+        // 同一个动作原样复用：它证明过的东西，再跑一次不会变多
+        for (const p of prepared) {
+          if (!p.parsed || p.name === 'finish') continue;
+          const sig = p.name + '|' + String(p.raw || '').replace(/\s+/g, ' ').trim();
+          const hit = (seen.get(sig) || 0) + 1;
+          seen.set(sig, hit);
+          if (hit !== this.repeatLimit) continue;
+          decisionPending = true; // 已经问的就是判断：只回正文也算交差
+          nudge('这一个 ' + p.name + ' 调用已经原样跑过 ' + hit + ' 次，结果不会因为再跑一次而变：换一个假设，或者把现在的判断写下来。');
+          this.emit('notice', '同一动作重复 ' + hit + ' 次，要求换路或收口');
+        }
+
+        // 探索预算：连续这么多步没有产物，就不许再收集，先把判断交出来
+        if (!closing && exploreStreak >= this.checkpointSteps * (decisionAsked + 1)) {
+          decisionAsked += 1;
+          decisionPending = true;
+          nudge(
+            '你已经连续 ' + exploreStreak + ' 步在探查，没有产出。停下来，只回一段正文、不要再调工具：' +
+              '1) 哪几条路已被证据排除，各是哪条证据；2) 还剩几条路，最多三条，写清代价、以及要不要用户自己动手；' +
+              '3) 这件事现在能不能做成，给一个明确判断。用户要的是判断，不是更多数据。' +
+              '已经到极限就调用 finish，把上限和退路写进 summary。'
+          );
+          this.emit('notice', '连续 ' + exploreStreak + ' 步没有产物，要求先给出上限与退路');
+        }
+        // 探索预算翻倍还没收口：不再给工具，只留 finish
+        if (!closing && exploreStreak >= this.checkpointSteps * 2) {
+          forceClosing = true;
+          this.emit('notice', '探索预算用尽（' + this.checkpointSteps * 2 + ' 步），下一步只收尾');
         }
 
         if (summary !== null) {

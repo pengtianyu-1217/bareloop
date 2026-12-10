@@ -26,6 +26,8 @@ export const DEFAULTS = {
   compactTokens: 40000, // 上下文超过这个值压缩一次
   keepRounds: 8, // 压缩后保留最近几轮原文
   nudgeAfterReadonly: 8, // 连续只读几步后要求先落盘
+  checkpointSteps: 12, // 连续几步没有产物就要求先给判断（上限 + 退路），而不是继续收集
+  repeatLimit: 3, // 同一个动作原样重复几次就认定它不会带来新信息
   filterOff: false, // 关掉工具结果的模型层过滤
   filterMinTokens: 2500, // 超过多少 token 才走模型层过滤
   filterMaxCalls: 2, // 每轮最多过滤几次
@@ -42,6 +44,8 @@ const RULES = {
   compactTokens: { min: 4000, max: 1000000 },
   keepRounds: { min: 1, max: 50 },
   nudgeAfterReadonly: { min: 1, max: 100 },
+  checkpointSteps: { min: 3, max: 200 },
+  repeatLimit: { min: 2, max: 20 },
   approvalTimeout: { min: 10, max: 86400 },
   filterMinTokens: { min: 200, max: 200000 },
   filterMaxCalls: { min: 0, max: 10 },
@@ -53,6 +57,8 @@ const ENV = {
   compactTokens: 'MINI_COMPACT_TOKENS',
   keepRounds: 'MINI_KEEP_ROUNDS',
   nudgeAfterReadonly: 'MINI_NUDGE_AFTER_READONLY',
+  checkpointSteps: 'MINI_CHECKPOINT_STEPS',
+  repeatLimit: 'MINI_REPEAT_LIMIT',
   approvalTimeout: 'MINI_APPROVAL_TIMEOUT',
   filterMinTokens: 'MINI_FILTER_MIN_TOKENS',
   filterMaxCalls: 'MINI_FILTER_MAX_CALLS',

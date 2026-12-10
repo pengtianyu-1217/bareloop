@@ -96,7 +96,8 @@ export class SessionStore {
     return { restored: false, id: this.id, title: '', count: 0, legacy };
   }
 
-  async create({ model, cwd }) {
+  /** workDir 是用户给这个会话指定的文件夹；不传就走默认的 workspace/日期/会话。 */
+  async create({ model, cwd, workDir }) {
     this.id = newSessionId();
     this.meta = {
       type: 'meta',
@@ -104,6 +105,7 @@ export class SessionStore {
       title: '',
       model: model || '',
       cwd: cwd || '',
+      workDir: workDir ? String(workDir) : '',
       createdAt: new Date().toISOString(),
     };
     this.events = [];
@@ -182,7 +184,10 @@ export class SessionStore {
           id,
           title: titleFrom(meta, events),
           updatedAt: last?.ts || meta.createdAt || '',
+          createdAt: meta.createdAt || '',
           count: events.length,
+          // 会话绑的文件夹（空 = 默认存储）。界面按它分组，也按它找产物。
+          workDir: meta.workDir || '',
         });
       } catch {
         out.push({ id, title: '', updatedAt: '', count: 0 });

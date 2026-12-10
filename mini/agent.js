@@ -9,12 +9,10 @@ import { trim, extract } from './filter.js';
 import { readIndex, appendEntries } from './memory.js';
 import { saveModel, modelInfo, readPricing, readApproval, saveApproval } from './config.js';
 import { dayString, sessionStamp, exists } from './util.js';
+import { limits } from './settings.js';
 
-const MAX_STEPS = Number(process.env.MINI_MAX_STEPS) || 50;
-export const KEEP_ROUNDS = Number(process.env.MINI_KEEP_ROUNDS) || 8; // 上下文里保留最近几轮原文
-// 压缩线必须高于「压完的地板」，否则压完仍在线上：摘要调用和一次全段重建都白付，上下文一点没小。
-// 地板 ≈ system(2015) + KEEP_ROUNDS × 每轮 token，实测每轮 3200 上下 → K=8 时约 28000。
-export const COMPACT_TOKENS = Number(process.env.MINI_COMPACT_TOKENS) || 40000;
+// 步数上限、压缩线、保留轮数、过滤阈值这些界面能改的项，都由 settings.js 每轮现读，
+// 不再冻在模块常量里——冻住的话在界面改了要重启进程才生效。
 const TOOL_OUTPUT_LIMIT = 12000; // 工具输出超过这么多字符就落盘，上下文只留路径和开头（与 read_file / read_doc 单次上限对齐）
 // 只读工具之间没有依赖，同一个回合里可以并行执行
 const READONLY_TOOLS = new Set(['read_file', 'read_doc', 'read_image', 'grep', 'glob', 'web_search', 'source_read', 'fetch_url', 'notebook_list', 'notebook_read', 'memory_read']);
@@ -28,9 +26,6 @@ const PASSTHROUGH_TOOLS = new Set(['read_file', 'read_doc']);
 // 历史里留下「正文可以省略」的样本，模型会照着学——实跑一次就把 26,857 字符的
 // 正文写成 68 字节的占位文件。省下的钱不够返工一次，宁可多付。
 // 入口过滤：工程层先削，压不动的大结果再让模型抽一次事实。一轮有次数上限，免得过滤本身变成开销。
-const FILTER_MIN_TOKENS = Number(process.env.MINI_FILTER_MIN_TOKENS) || 2500;
-const FILTER_MAX_CALLS = Number(process.env.MINI_FILTER_MAX_CALLS) || 2;
-const FILTER_OFF = String(process.env.MINI_FILTER || '').toLowerCase() === 'off';
 // 「需要确认」档位下要停下来问的工具：会改磁盘或者跑命令的，读的一律不问
 const RISKY_TOOLS = new Set(['shell', 'write_file', 'edit_file', 'notebook_write', 'notebook_append', 'memory_write']);
 // job 只有 start / stop 算动手：peek 和 list 是读的，不该每次都弹一次确认，
@@ -41,14 +36,12 @@ function isRisky(name, args) {
   if (name === 'job') return RISKY_JOB_ACTIONS.has(String(args?.action || '').trim().toLowerCase());
   return RISKY_TOOLS.has(name);
 }
-const APPROVAL_TIMEOUT = Number(process.env.MINI_APPROVAL_TIMEOUT) || 10 * 60 * 1000; // 等这么久没人点就当拒绝
 // 到步数上限的收尾那一轮只留 finish：工具定义还在，模型不会把调用当正文吐出来，
 // 又只够得着收尾这一个动作。给 tool_choice:'none' 不行——网关会把 tools 整段剥掉（实测 prompt 少 2500 token）。
 const CLOSING_TOOLS = toolDefinitions.filter((d) => d.function?.name === 'finish');
 // 会落盘的工具：用来判断一轮里到底有没有产出
 const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'notebook_write', 'notebook_append']);
 // 连续这么多步只有只读、且还没有任何产物，就明确要求它先落盘，别一直读到撞上限
-const NUDGE_AFTER_READONLY = Number(process.env.MINI_NUDGE_AFTER_READONLY) || 8;
 
 /** 一次请求的花费；单价按 元/百万 token。 */
 function costOf(u, price) {
@@ -165,7 +158,10 @@ export class Agent extends EventEmitter {
     this.workspaceDir = workspaceDir;
     this.notebookDir = notebookDir;
     this.memoryDir = memoryDir;
-    this.maxSteps = MAX_STEPS;
+    this.miniDir = miniDir;
+    // 运行参数（步数上限、压缩线、保留轮数、过滤、审批超时、只读催促）都来自设置，
+    // 每轮开头重新读一次：界面里改完下一轮就生效，不用重启进程。
+    this.applySettings();
     this.runSeq = 0;
     // 笔记本是「一会话一本」：路径由会话决定，工具层通过这个取值函数拿到当前会话那本
     this.execute = createTools({
@@ -188,10 +184,26 @@ export class Agent extends EventEmitter {
     this.approvalMode = readApproval(miniDir);
   }
 
+  /** 重新读一遍设置：界面改过的运行参数在这里落到实例上。 */
+  applySettings() {
+    const s = limits(this.miniDir);
+    this.maxSteps = s.maxSteps;
+    this.keepRounds = s.keepRounds;
+    this.compactTokens = s.compactTokens;
+    this.filterOff = s.filterOff;
+    this.filterMinTokens = s.filterMinTokens;
+    this.filterMaxCalls = s.filterMaxCalls;
+    this.approvalTimeout = s.approvalTimeout * 1000; // 设置里是秒，定时器要毫秒
+    this.nudgeAfterReadonly = s.nudgeAfterReadonly;
+    return s;
+  }
+
   /** 算出当天的工作目录，并重新读一遍记忆索引。 */
   async prepare() {
     this.day = dayString(new Date());
-    this.workDir = path.join(this.workspaceDir, this.day, sessionDirName(this.session.id));
+    // 会话可以绑在用户指定的文件夹上（新建时选的）；没指定就还是 workspace/日期/会话
+    const pinned = String(this.session.meta?.workDir || '').trim();
+    this.workDir = pinned || path.join(this.workspaceDir, this.day, sessionDirName(this.session.id));
     this.memoryIndex = await readIndex(this.memoryDir);
     // 一会话一本：路径只由会话 id 决定，跨天续做还是同一本，不用模型自己猜目录名。
     this.notebookName = sessionStamp(this.session.id) + '.md';
@@ -243,9 +255,9 @@ export class Agent extends EventEmitter {
   }
 
   /** 另起一个新会话（多会话下也就是另起一个 Agent）。 */
-  async startNew() {
+  async startNew(workDir) {
     await this.ensureDirs();
-    await this.session.create({ model: this.config.model, cwd: this.cwd });
+    await this.session.create({ model: this.config.model, cwd: this.cwd, workDir });
     await this.prepare();
     this.notebookExists = false; // 新会话的笔记本名不可能已经存在
     return this.session.id;
@@ -271,7 +283,7 @@ export class Agent extends EventEmitter {
     // 记忆索引不在这里读：它嵌在 system prompt 里，轮内每步重读一次，写记忆就会让前缀整段失效。
     // 每轮开头的 prepare() 已经重读过。
     const build = () => {
-      const view = buildMessages(this.session.events, { keepRounds: KEEP_ROUNDS });
+      const view = buildMessages(this.session.events, { keepRounds: this.keepRounds });
       return {
         view,
         messages: [{ role: 'system', content: this.systemPrompt(view.summary) }, ...repair(view.messages)],
@@ -279,7 +291,7 @@ export class Agent extends EventEmitter {
     };
     let { view, messages } = build();
     // 一轮里最多试一次压缩：折叠不动就只提示一次，不每一步都重试
-    if (!this.compactTried && estimateTokens(messages) > COMPACT_TOKENS) {
+    if (!this.compactTried && estimateTokens(messages) > this.compactTokens) {
       this.compactTried = true;
       const r = await this.compact({ signal });
       if (r.compacted) ({ view, messages } = build());
@@ -304,7 +316,7 @@ export class Agent extends EventEmitter {
 
   /** 把最近 K 轮之前的历史折叠成一段摘要，追加一条 summary 事件。 */
   async compact({ signal } = {}) {
-    const view = buildMessages(this.session.events, { keepRounds: KEEP_ROUNDS });
+    const view = buildMessages(this.session.events, { keepRounds: this.keepRounds });
     if (!view.dropped.length) return { compacted: false, reason: '没有可以折叠的历史' };
     let transcript = view.dropped.map(describe).filter(Boolean).join('\n');
     if (transcript.length > 20000) transcript = '（更早的内容已省略）\n' + transcript.slice(-20000);
@@ -350,7 +362,7 @@ export class Agent extends EventEmitter {
     let note = body === raw ? '' : '（原文 ' + raw.length + ' 字符，已压缩）\n';
 
     // 模型层：只对真正大的结果开，且一轮有次数上限
-    if (!FILTER_OFF && estimateText(body) > FILTER_MIN_TOKENS && this.filterCalls < FILTER_MAX_CALLS) {
+    if (!this.filterOff && estimateText(body) > this.filterMinTokens && this.filterCalls < this.filterMaxCalls) {
       this.filterCalls += 1;
       try {
         const out = await extract({ text: body, name, maxChars: budget, config: this.config, signal });
@@ -382,8 +394,8 @@ export class Agent extends EventEmitter {
 
   // ── 会话管理 ────────────────────────────────────────────────
 
-  async newSession() {
-    await this.session.create({ model: this.config.model, cwd: this.cwd });
+  async newSession(workDir) {
+    await this.session.create({ model: this.config.model, cwd: this.cwd, workDir });
     await this.prepare();
   }
 
@@ -439,7 +451,7 @@ export class Agent extends EventEmitter {
       const timer = setTimeout(() => {
         this.emit('notice', '等审批超时，这次 ' + name + ' 按拒绝处理');
         done(false);
-      }, APPROVAL_TIMEOUT);
+      }, this.approvalTimeout);
       if (signal?.aborted) return done(false);
       signal?.addEventListener('abort', onAbort, { once: true });
       this.pending.set(key, { id: key, name, args, resolve: done });
@@ -544,7 +556,7 @@ export class Agent extends EventEmitter {
     if (last) contextTokens = (last.usage.prompt || 0) + (last.usage.completion || 0);
     if (!contextTokens) {
       // 接口没给 usage（或还没调用过模型）：按当前要发出去的上下文估一个
-      const view = buildMessages(events, { keepRounds: KEEP_ROUNDS });
+      const view = buildMessages(events, { keepRounds: this.keepRounds });
       contextTokens = estimateTokens([
         { role: 'system', content: this.systemPrompt(view.summary) },
         ...view.messages,
@@ -581,7 +593,7 @@ export class Agent extends EventEmitter {
     });
     return {
       model: this.config.model,
-      context: { tokens: contextTokens, limit, compactAt: COMPACT_TOKENS, keepRounds: KEEP_ROUNDS, estimated },
+      context: { tokens: contextTokens, limit, compactAt: this.compactTokens, keepRounds: this.keepRounds, estimated },
       last: speed,
       run: strip(run),
       session: strip(totals),
@@ -592,6 +604,7 @@ export class Agent extends EventEmitter {
   // ── 主循环 ──────────────────────────────────────────────────
 
   async run(text, { signal } = {}) {
+    this.applySettings();
     await this.prepare();
     // 后台任务活过一轮，下一轮得知道它们在：只在开轮时算一次，别每步都查
     this.pendingJobs = await jobSummary(this.session.miniDir, this.workDir);
@@ -757,11 +770,11 @@ export class Agent extends EventEmitter {
         } else {
           readonlyStreak = 0;
         }
-        if (writesDone === 0 && readonlyStreak >= NUDGE_AFTER_READONLY) {
+        if (writesDone === 0 && readonlyStreak >= this.nudgeAfterReadonly) {
           readonlyStreak = 0;
-          this.emit('notice', '连续 ' + NUDGE_AFTER_READONLY + ' 步只有读取、还没有产物，要求它先落盘');
+          this.emit('notice', '连续 ' + this.nudgeAfterReadonly + ' 步只有读取、还没有产物，要求它先落盘');
           this.pendingNudge =
-            '已经连续 ' + NUDGE_AFTER_READONLY + ' 步只读、还没有写出任何文件。现在就把已有结论写成骨架文件（write_file），之后用 edit_file 逐段补充；不要再继续只读收集。';
+            '已经连续 ' + this.nudgeAfterReadonly + ' 步只读、还没有写出任何文件。现在就把已有结论写成骨架文件（write_file），之后用 edit_file 逐段补充；不要再继续只读收集。';
         }
 
         if (summary !== null) {

@@ -4,7 +4,23 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#f5f5f5">
-<script>try{if(localStorage.getItem('mini-theme')==='dark')document.documentElement.setAttribute('data-theme','dark');}catch(e){}</script>
+<script>try{
+  var _t = localStorage.getItem('mini-theme'), _a = localStorage.getItem('mini-accent');
+  if (_t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+  var _pre = { orange: ['#eb6c36','#ff8f63'], blue: ['#2e6fd8','#8fb6f5'], green: ['#2f7d5d','#5fce9b'], violet: ['#7a5cd6','#b3a0f0'], rose: ['#d64570','#ff8fa8'], slate: ['#4f5d75','#b6bbc8'] };
+  if (_a) {
+    var _p = /^#[0-9a-f]{6}$/i.test(_a) ? _a : _pre[_a];
+    var _hex = typeof _p === 'string' ? _p : (_p ? _p[_t === 'dark' ? 1 : 0] : '');
+    if (_hex) {
+      var _r = parseInt(_hex.slice(1,3),16), _g = parseInt(_hex.slice(3,5),16), _b = parseInt(_hex.slice(5,7),16);
+      var _s = document.documentElement.style;
+      _s.setProperty('--accent', _hex);
+      _s.setProperty('--accent-tint', 'rgba(' + _r + ',' + _g + ',' + _b + ',' + (_t === 'dark' ? 0.16 : 0.09) + ')');
+      _s.setProperty('--accent-line', 'rgba(' + _r + ',' + _g + ',' + _b + ',' + (_t === 'dark' ? 0.6 : 0.55) + ')');
+      _s.setProperty('--on-accent', (0.2126*_r + 0.7152*_g + 0.0722*_b) / 255 > 0.62 ? '#1a1207' : '#ffffff');
+    }
+  }
+}catch(e){}</script>
 <title>mini agent</title>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600&family=Noto+Serif+SC:wght@400;600&display=swap" rel="stylesheet">
 <style>
@@ -199,7 +215,7 @@
   }
   .box textarea::placeholder { color: var(--soft); }
   .icon-btn { flex: none; width: 34px; height: 34px; border-radius: 50%; border: none; cursor: pointer; font-size: 15px; display: grid; place-items: center; transition: .15s; }
-  #send { background: var(--accent); color: #fff; }
+  #send { background: var(--accent); color: var(--on-accent, #fff); }
   #send:hover { filter: brightness(1.07); }
   #send:disabled { opacity: .38; cursor: default; }
   #stop { background: var(--bad-tint); color: var(--bad); }
@@ -258,8 +274,8 @@
   .session .s-title { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .session .s-title.untitled { color: var(--soft); }
   .session .s-meta { font-family: var(--font-mono); font-size: 10.5px; color: var(--soft); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .s-actions { display: flex; gap: 2px; flex: none; opacity: 0; transition: opacity .12s; }
-  .session:hover .s-actions, .session.confirm .s-actions, .s-actions:focus-within { opacity: 1; }
+  .s-actions { display: flex; gap: 2px; flex: none; opacity: .38; transition: opacity .12s; }
+  .session:hover .s-actions, .session.active .s-actions, .session.confirm .s-actions, .s-actions:focus-within { opacity: 1; }
   .s-act {
     display: grid; place-items: center; font: inherit; font-size: 11.5px; color: var(--soft);
     background: none; border: none; border-radius: 5px; padding: 3px 5px; cursor: pointer; transition: .12s;
@@ -281,13 +297,79 @@
     border: 1px solid var(--rule); border-radius: 8px; padding: 8px 10px; outline: none; width: 100%;
   }
   .cfg-row input:focus, .cfg-row select:focus { border-color: var(--accent-line); }
-  .cfg-save { align-self: flex-start; }
   .cfg-sep { border-top: 1px solid var(--rule-soft); margin: 3px 0; }
   .cfg-note { font-family: var(--font-mono); font-size: 10.5px; color: var(--soft); line-height: 1.5; }
   .cfg-prices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
   .cfg-prices .cfg-row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .menu-foot { flex: none; padding: 4px; border-top: 1px solid var(--rule-soft); }
   .scrim { position: fixed; inset: 0; background: var(--scrim); z-index: 25; }
+  /* 设置面板：分节 + 分段开关 + 主色色板 */
+  .panel.wide { width: min(460px, 94vw); }
+  .set-sec { display: flex; flex-direction: column; gap: 11px; padding-top: 14px; border-top: 1px solid var(--rule-soft); }
+  .set-sec:first-child { padding-top: 0; border-top: none; }
+  .seg { display: inline-flex; gap: 2px; padding: 2px; background: var(--paper); border: 1px solid var(--rule); border-radius: 9px; }
+  .seg button { font: inherit; font-family: var(--font-mono); font-size: 12px; color: var(--muted); background: none; border: none; border-radius: 7px; padding: 5px 12px; cursor: pointer; }
+  .seg button.on { background: var(--card); color: var(--ink); box-shadow: var(--shadow-box); }
+  .seg button:hover { color: var(--ink); }
+  .swatches { display: flex; flex-wrap: wrap; gap: 7px; }
+  .swatch { width: 24px; height: 24px; border-radius: 50%; border: 2px solid var(--card); box-shadow: 0 0 0 1px var(--rule); cursor: pointer; padding: 0; }
+  .swatch.on { box-shadow: 0 0 0 2px var(--ink); }
+  .cfg-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .set-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  #set-save { border-color: var(--accent-line); color: var(--accent); }
+  .env-note { font-family: var(--font-mono); font-size: 10px; color: var(--soft); line-height: 1.6; }
+  /* 会话树：按工作目录分组 */
+  .pgroup { margin-bottom: 4px; }
+  .pgroup-head { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px 8px; background: none; border: none; border-radius: 7px; cursor: pointer; font: inherit; font-family: var(--font-mono); font-size: 11px; color: var(--soft); text-align: left; }
+  .pgroup-head:focus-visible { outline: 1px solid var(--accent-line); outline-offset: -1px; }
+  .pgroup-head:hover { background: var(--wash-1); color: var(--muted); }
+  .pgroup-head .g-caret { width: 10px; flex: none; opacity: .7; }
+  .pgroup-head .g-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pgroup-head .g-n { flex: none; opacity: .7; }
+  .pgroup-body { display: flex; flex-direction: column; gap: 1px; padding-left: 4px; }
+  .pgroup.collapsed .pgroup-body { display: none; }
+  /* 文件浏览 */
+  .pathbar { flex: none; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--rule-soft); font-family: var(--font-mono); font-size: 11px; color: var(--soft); }
+  .pathbar span.sep { opacity: .5; }
+  .pathbar .crumb { background: none; border: none; padding: 0; font: inherit; color: var(--link); cursor: pointer; }
+  .pathbar .crumb:hover { text-decoration: underline; }
+  .pick-bar { flex: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 8px; }
+  .file-list { flex: 1; overflow-y: auto; padding: 6px; overscroll-behavior: contain; }
+  .file-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 9px; background: none; border: none; border-radius: 7px; cursor: pointer; font: inherit; font-family: var(--font-mono); font-size: 12px; color: var(--muted); text-align: left; }
+  .file-row:hover { background: var(--wash-1); color: var(--ink); }
+  .file-row .f-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-row .f-meta { flex: none; font-size: 10.5px; color: var(--soft); }
+  .file-row.dir .f-name { color: var(--ink); }
+  .file-view { flex: none; max-height: 56%; overflow: auto; border-top: 1px solid var(--rule); background: var(--paper); padding: 10px 12px; }
+  .file-view h4 { margin: 0 0 6px; font-family: var(--font-mono); font-size: 11px; font-weight: 500; color: var(--muted); display: flex; gap: 8px; align-items: center; }
+  .file-view h4 .f-note { font-weight: 400; color: var(--soft); }
+  .file-text { margin: 0; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.55; color: var(--ink); white-space: pre-wrap; word-break: break-word; }
+  .file-view img { max-width: 100%; border-radius: 8px; border: 1px solid var(--rule); display: block; }
+  .file-view a { color: var(--link); font-family: var(--font-mono); font-size: 11.5px; }
+
+  /* 顶栏设置按钮：图标 + 文字 */
+  #settings-btn { display: inline-flex; align-items: center; gap: 6px; }
+  /* 设置面板：分页签切换，一屏只显示一节 */
+  .set-tabs { display: flex; gap: 2px; padding: 8px 12px; border-bottom: 1px solid var(--rule-soft); }
+  .set-tabs button {
+    flex: 1; font: inherit; font-family: var(--font-mono); font-size: 11.5px; color: var(--soft);
+    background: none; border: none; border-radius: 7px; padding: 6px 4px; cursor: pointer;
+  }
+  .set-tabs button:hover { color: var(--ink); background: var(--wash-1); }
+  .set-tabs button.on { background: var(--accent-tint); color: var(--accent); }
+  .set-sec[data-tab] { display: none; padding-top: 0; border-top: none; }
+  .set-sec[data-tab].on { display: flex; }
+  /* 侧栏：会话树在上，产物文件在下，不再互相盖住 */
+  .pane-files { flex: 0 0 44%; min-height: 160px; display: flex; flex-direction: column; border-top: 1px solid var(--rule); overflow: hidden; }
+  .pane-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 8px 12px 4px; }
+  .pane-head .eyebrow { flex: none; }
+  .pane-note { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 10.5px; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pgroup-head .g-add {
+    flex: none; display: grid; place-items: center; width: 18px; height: 18px; padding: 0;
+    font: inherit; font-size: 12px; line-height: 1; color: var(--soft);
+    background: none; border: none; border-radius: 5px; cursor: pointer;
+  }
+  .pgroup-head .g-add:hover { background: var(--wash-3); color: var(--ink); }
   @media (hover: none) { .session .s-actions { opacity: 1; } }
   .stream::-webkit-scrollbar, .menu-list::-webkit-scrollbar, .session-list::-webkit-scrollbar, .tool-out::-webkit-scrollbar { width: 9px; height: 9px; }
   .stream::-webkit-scrollbar-thumb, .menu-list::-webkit-scrollbar-thumb, .session-list::-webkit-scrollbar-thumb, .tool-out::-webkit-scrollbar-thumb {
@@ -330,7 +412,6 @@
     --shadow-box: 0 1px 2px rgba(0,0,0,0.3);
     --bad-tint: rgba(255,133,119,0.16);
   }
-  html[data-theme="dark"] #send { color: #1a1207; }
 
   @media (max-width: 640px) {
     .topbar { padding: 11px 14px 9px; gap: 10px; align-items: center; }
@@ -363,8 +444,8 @@
     </div>
   </div>
   <div class="actions">
-    <button id="theme-btn" class="ghost ghost-icon" type="button" aria-label="切换深浅色" title="切换深浅色">
-      <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor"/></svg>
+    <button id="settings-btn" class="ghost" type="button" aria-label="设置" title="设置">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>设置
     </button>
     <button id="sessions-btn" class="ghost" type="button">会话</button>
   </div>
@@ -396,41 +477,120 @@
     <span class="eyebrow">会话</span>
     <div class="panel-tools">
       <button id="panel-new" class="ghost" type="button">新建</button>
+      <button id="panel-pick" class="ghost" type="button">选目录</button>
       <button id="panel-close" class="ghost" type="button">关闭</button>
     </div>
   </div>
   <div class="panel-search"><input id="session-search" type="search" placeholder="搜索标题或时间" autocomplete="off"></div>
   <div class="session-list" id="session-list"></div>
+  <div class="pane-files" id="files">
+    <div class="pane-head">
+      <span class="eyebrow">产物文件</span>
+      <span class="pane-note" id="files-note">—</span>
+      <a id="files-dl" class="ghost" href="#" hidden>下载</a>
+    </div>
+    <div class="pathbar" id="files-path"></div>
+    <div class="file-list" id="files-list"></div>
+    <div class="file-view" id="files-view" hidden></div>
+  </div>
   <div class="panel-foot" id="session-count"></div>
 </aside>
 
 <div class="menu" id="model-menu" hidden>
   <div class="menu-head"><input id="model-search" class="menu-search" type="search" placeholder="搜索模型" autocomplete="off"></div>
   <div class="menu-list" id="model-list"></div>
-  <div class="menu-foot"><button id="cfg-open" class="mm-item" type="button"><span class="mm-name">模型服务</span></button></div>
+  <div class="menu-foot"><button id="cfg-open" class="mm-item" type="button"><span class="mm-name">设置</span></button></div>
 </div>
 
-<aside class="panel" id="cfg" hidden>
+<aside class="panel wide" id="set" hidden>
   <div class="panel-head">
-    <span class="eyebrow">模型服务</span>
-    <div class="panel-tools"><button id="cfg-close" class="ghost" type="button">关闭</button></div>
+    <span class="eyebrow">设置</span>
+    <div class="panel-tools"><button id="set-close" class="ghost" type="button">关闭</button></div>
   </div>
-  <div class="cfg-body">
-    <label class="cfg-row"><span>地址</span><input id="cfg-base" type="text" spellcheck="false" autocapitalize="off" placeholder="https://api.example.com/v1"></label>
-    <label class="cfg-row"><span>密钥</span><input id="cfg-key" type="password" spellcheck="false" autocapitalize="off"></label>
-    <label class="cfg-row"><span>模型</span><input id="cfg-model" type="text" spellcheck="false" autocapitalize="off"></label>
-    <button id="cfg-save" class="ghost cfg-save" type="button">保存</button>
-    <div class="cfg-sep"></div>
-    <div class="cfg-note">单价 · 元/百万 token，用来折算上下文花费（选填）</div>
-    <div class="cfg-prices">
-      <label class="cfg-row"><span>输入</span><input id="cfg-in" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
-      <label class="cfg-row"><span>缓存命中</span><input id="cfg-cached" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
-      <label class="cfg-row"><span>输出</span><input id="cfg-out" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
+  <div class="set-tabs" id="set-tabs">
+    <button type="button" data-tab="look" class="on">外观</button>
+    <button type="button" data-tab="model">模型</button>
+    <button type="button" data-tab="appr">审批</button>
+    <button type="button" data-tab="run">运行</button>
+    <button type="button" data-tab="store">存储</button>
+  </div>
+  <div class="cfg-body" id="set-body">
+
+    <section class="set-sec" data-tab="look">
+      <div class="cfg-row"><span>主题</span>
+        <div class="seg" id="set-theme">
+          <button type="button" data-v="light">浅色</button>
+          <button type="button" data-v="dark">深色</button>
+        </div>
+      </div>
+      <div class="cfg-row"><span>主色</span><div class="swatches" id="set-accent"></div></div>
+      <label class="cfg-row"><span>自定义主色（#rrggbb，留空用上面的）</span><input id="set-accent-hex" type="text" spellcheck="false" placeholder="#eb6c36"></label>
+    </section>
+
+    <section class="set-sec" data-tab="model">
+      <label class="cfg-row"><span>地址</span><input id="cfg-base" type="text" spellcheck="false" autocapitalize="off" placeholder="https://api.example.com/v1"></label>
+      <label class="cfg-row"><span>密钥（留空沿用已存的）</span><input id="cfg-key" type="password" spellcheck="false" autocapitalize="off"></label>
+      <label class="cfg-row"><span>模型</span><input id="cfg-model" type="text" spellcheck="false" autocapitalize="off"></label>
+      <div class="cfg-note">单价 · 元/百万 token，用来折算上下文花费（选填）</div>
+      <div class="cfg-prices">
+        <label class="cfg-row"><span>输入</span><input id="cfg-in" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
+        <label class="cfg-row"><span>缓存命中</span><input id="cfg-cached" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
+        <label class="cfg-row"><span>输出</span><input id="cfg-out" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
+      </div>
+    </section>
+
+    <section class="set-sec" data-tab="appr">
+      <label class="cfg-row"><span>档位 · 会跑命令或写文件的调用要不要先问</span><select id="cfg-approval"><option value="confirm">需要确认</option><option value="auto">自动执行</option></select></label>
+      <label class="cfg-row"><span>等待允许超时（秒，超时按拒绝）</span><input id="set-approval-timeout" type="number" min="10" max="86400" step="10" inputmode="numeric"></label>
+    </section>
+
+    <section class="set-sec" data-tab="run">
+      <div class="cfg-grid">
+        <label class="cfg-row"><span>单轮步数上限</span><input id="set-max-steps" type="number" min="1" max="500" inputmode="numeric"></label>
+        <label class="cfg-row"><span>压缩线（token）</span><input id="set-compact" type="number" min="4000" max="1000000" step="1000" inputmode="numeric"></label>
+        <label class="cfg-row"><span>压缩后保留轮数</span><input id="set-keep" type="number" min="1" max="50" inputmode="numeric"></label>
+        <label class="cfg-row"><span>只读几步后催落盘</span><input id="set-nudge" type="number" min="1" max="100" inputmode="numeric"></label>
+        <label class="cfg-row"><span>工具结果过滤</span><select id="set-filter"><option value="on">开</option><option value="off">关</option></select></label>
+        <label class="cfg-row"><span>过滤阈值（token）</span><input id="set-filter-min" type="number" min="200" max="200000" step="100" inputmode="numeric"></label>
+        <label class="cfg-row"><span>每轮最多过滤几次</span><input id="set-filter-calls" type="number" min="0" max="10" inputmode="numeric"></label>
+      </div>
+      <label class="cfg-row"><span>看图模型（留空用内置默认）</span><input id="set-vision" type="text" spellcheck="false" placeholder="deepseek/deepseek-v4-flash-vision-exp"></label>
+      <div class="env-note" id="set-env-note" hidden></div>
+    </section>
+
+    <section class="set-sec" data-tab="store">
+      <div class="cfg-note" id="set-paths"></div>
+      <div class="cfg-note">新建会话时可以选一个工作目录；不选就用默认存储，按天分开。</div>
+    </section>
+
+  </div>
+  <div class="panel-foot set-foot">
+    <span class="cfg-note" id="set-hint"></span>
+    <div class="panel-tools">
+      <button id="set-reset" class="ghost" type="button">恢复默认</button>
+      <button id="set-save" class="ghost" type="button">保存</button>
     </div>
-    <button id="cfg-price-save" class="ghost cfg-save" type="button">保存单价</button>
-    <div class="cfg-sep"></div>
-    <div class="cfg-note">审批 · 会跑命令或写文件的调用要不要先问一下（只读工具不问）</div>
-    <label class="cfg-row"><span>档位</span><select id="cfg-approval"><option value="confirm">需要确认</option><option value="auto">自动执行</option></select></label>
+  </div>
+</aside>
+
+<aside class="panel wide" id="pick" hidden>
+  <div class="panel-head">
+    <span class="eyebrow">选择工作目录</span>
+    <div class="panel-tools"><button id="pick-close" class="ghost" type="button">关闭</button></div>
+  </div>
+  <div class="pathbar" id="pick-path"></div>
+  <div class="pick-bar">
+    <button id="pick-up" class="ghost" type="button">上一级</button>
+    <button id="pick-home" class="ghost" type="button">用户目录</button>
+    <button id="pick-cwd" class="ghost" type="button">仓库目录</button>
+  </div>
+  <div class="file-list" id="pick-list"></div>
+  <div class="panel-foot set-foot">
+    <span class="cfg-note">不选就是默认存储</span>
+    <div class="panel-tools">
+      <button id="pick-default" class="ghost" type="button">用默认存储</button>
+      <button id="pick-use" class="ghost" type="button">在此新建会话</button>
+    </div>
   </div>
 </aside>
 
@@ -478,6 +638,18 @@
   var panel = $('panel'), scrim = $('scrim'), sessionList = $('session-list');
   var sessionSearch = $('session-search'), sessionCount = $('session-count');
   var statsEl = $('stats'), approveEl = $('approve');
+  // 设置 / 文件 / 选目录三个侧栏：同一时刻只开一个，共用一个遮罩
+  var setPanel = $('set'), pickPanel = $('pick');
+  var filesNote = $('files-note');
+  var filesList = $('files-list'), filesPathEl = $('files-path'), filesView = $('files-view'), filesDl = $('files-dl');
+  var pickList = $('pick-list'), pickPathEl = $('pick-path');
+  var setThemeBox = $('set-theme'), setAccentBox = $('set-accent'), setAccentHex = $('set-accent-hex');
+  var setPaths = $('set-paths'), setHint = $('set-hint'), setEnvNote = $('set-env-note');
+  var settingsNow = null;
+  var appearance = { theme: 'light', accent: 'orange' };
+  // 外观是「点了就存」的：用它记住请求发出之后人有没有再动过外观，
+  // 免得异步回来的旧值把手动选的顶回去（声明放在这里，applyAppearance 里就要用）
+  var lookTouched = 0;
   var approvalMode = 'confirm';
   var pendingApproval = null;
 
@@ -992,6 +1164,12 @@
         if (m.state) applyState(m.state);
         loadModels();
         break;
+      case 'settings':
+        if (m.settings) {
+          applyAppearance(m.settings.theme || appearance.theme, m.settings.accent || appearance.accent, true);
+          if (!setPanel.hidden) loadSettings();
+        }
+        break;
       case 'sessions':
         if (m.state) applyState(m.state);
         if (m.removed && confirmId === m.removed) confirmId = '';
@@ -1050,7 +1228,8 @@
     if (e.key !== 'Escape') return;
     if (!modelMenu.hidden) { closeMenu(); return; }
     if (!panel.hidden) { closePanel(); return; }
-    if (!cfgPanel.hidden) { closeCfg(); return; }
+    if (!setPanel.hidden) { closeSettings(); return; }
+    if (!pickPanel.hidden) { closePick(); return; }
     if (!titleInput.hidden) { endTitleEdit(false); return; }
     abort();
   });
@@ -1184,7 +1363,8 @@
   // ── 会话面板 ──────────────────────────────────────────────
   var ICON = {
     pencil: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17v3Z"/></svg>',
-    trash: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>'
+    trash: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>'
   };
 
   function pad2(n) { return String(n).padStart(2, '0'); }
@@ -1205,23 +1385,98 @@
     });
   }
 
+  // 分组折叠状态按目录记住，换个浏览器还在
+  var collapsedGroups = {};
+  try { collapsedGroups = JSON.parse(localStorage.getItem('mini-groups') || '{}') || {}; } catch (e) { collapsedGroups = {}; }
+  function saveCollapsed() {
+    try { localStorage.setItem('mini-groups', JSON.stringify(collapsedGroups)); } catch (e) { /* 存不了就算了 */ }
+  }
+  function groupKey(s) { return s.workDir ? 'd:' + s.workDir : 'default'; }
+  function groupLabel(s) {
+    if (!s.workDir) return '默认存储';
+    var parts = String(s.workDir).split(/[\\/]/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : String(s.workDir);
+  }
+  function groupCount(list) {
+    var seen = {};
+    list.forEach(function (s) { seen[groupKey(s)] = true; });
+    return Object.keys(seen).length;
+  }
+
+  /** 会话按工作目录分组：选了文件夹的是一个组，没选的全在「默认存储」里。 */
   function renderSessions() {
     var q = sessionSearch.value.trim().toLowerCase();
     var list = sessionData.filter(function (s) {
       if (!q) return true;
-      return (s.title || '').toLowerCase().indexOf(q) >= 0 || s.id.toLowerCase().indexOf(q) >= 0;
+      return (s.title || '').toLowerCase().indexOf(q) >= 0 ||
+        s.id.toLowerCase().indexOf(q) >= 0 ||
+        String(s.workDir || '').toLowerCase().indexOf(q) >= 0;
     });
     sessionList.innerHTML = '';
     sessionCount.textContent = q
       ? '匹配 ' + list.length + ' / 共 ' + sessionData.length + ' 个会话'
-      : '共 ' + sessionData.length + ' 个会话';
+      : '共 ' + sessionData.length + ' 个会话 · ' + groupCount(list) + ' 个目录';
     if (!list.length) {
       var empty = node('div', 's-empty');
       empty.textContent = q ? '没有匹配的会话' : '还没有会话';
       sessionList.appendChild(empty);
       return;
     }
-    list.forEach(function (s) { sessionList.appendChild(sessionRow(s)); });
+
+    var order = [], map = {};
+    list.forEach(function (s) {
+      var k = groupKey(s);
+      if (!map[k]) {
+        map[k] = { key: k, label: groupLabel(s), dir: s.workDir || '', items: [] };
+        order.push(map[k]);
+      }
+      map[k].items.push(s);
+    });
+    // 指定了目录的排在前面，默认存储垫底
+    order.sort(function (a, b) { return a.dir === b.dir ? 0 : a.dir ? -1 : 1; });
+
+    order.forEach(function (g) {
+      var box = node('div', 'pgroup' + (collapsedGroups[g.key] ? ' collapsed' : ''));
+      // 组头用 div：里面还要放一个「+」，button 里嵌套 button 点不准
+      var head = node('div', 'pgroup-head');
+      head.setAttribute('role', 'button');
+      head.tabIndex = 0;
+      head.title = g.dir || '默认存储：workspace/日期/会话';
+      var caret = node('span', 'g-caret');
+      caret.textContent = collapsedGroups[g.key] ? '\u25B8' : '\u25BE';
+      var name = node('span', 'g-name');
+      name.textContent = g.label;
+      var num = node('span', 'g-n');
+      num.textContent = String(g.items.length);
+      var addBtn = node('button', 'g-add');
+      addBtn.type = 'button';
+      addBtn.textContent = '+';
+      addBtn.title = g.dir ? '在这个目录新建会话' : '在默认存储里新建会话';
+      addBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        createSession(g.dir, true);
+      });
+      head.appendChild(caret);
+      head.appendChild(name);
+      head.appendChild(num);
+      head.appendChild(addBtn);
+      head.addEventListener('click', function () {
+        if (collapsedGroups[g.key]) delete collapsedGroups[g.key];
+        else collapsedGroups[g.key] = true;
+        saveCollapsed();
+        renderSessions();
+      });
+      head.addEventListener('keydown', function (e) {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        head.click();
+      });
+      var body = node('div', 'pgroup-body');
+      g.items.forEach(function (s) { body.appendChild(sessionRow(s)); });
+      box.appendChild(head);
+      box.appendChild(body);
+      sessionList.appendChild(box);
+    });
   }
 
   function sessionRow(s) {
@@ -1280,6 +1535,10 @@
       actions.appendChild(yes);
       actions.appendChild(no);
     } else {
+      var fold = node('button', 's-act');
+      fold.type = 'button';
+      fold.title = '看这个会话的产物文件';
+      fold.innerHTML = ICON.folder;
       var ren = node('button', 's-act');
       ren.type = 'button';
       ren.title = '重命名';
@@ -1290,6 +1549,8 @@
       del.innerHTML = ICON.trash;
       ren.addEventListener('click', function (e) { e.stopPropagation(); renamingId = s.id; renderSessions(); });
       del.addEventListener('click', function (e) { e.stopPropagation(); confirmId = s.id; renderSessions(); });
+      fold.addEventListener('click', function (e) { e.stopPropagation(); openFiles(s.id); });
+      actions.appendChild(fold);
       actions.appendChild(ren);
       actions.appendChild(del);
     }
@@ -1318,25 +1579,35 @@
         renderSessions();
         return;
       }
-      if (r.data.wasCurrent) { log.innerHTML = ''; loadHistory(); }
       if (r.data.state) applyState(r.data.state);
+      if (r.data.wasCurrent) { log.innerHTML = ''; loadHistory(); }
       loadSessions();
     });
   }
 
-  function openPanel() {
-    closeCfg();
-    panel.hidden = false;
+  function hidePanels() {
+    panel.hidden = true;
+    setPanel.hidden = true;
+    pickPanel.hidden = true;
+    scrim.hidden = true;
+  }
+  function showPanel(which) {
+    hidePanels();
+    which.hidden = false;
     scrim.hidden = false;
+  }
+  function openPanel() {
     confirmId = '';
     renamingId = '';
     sessionSearch.value = '';
-    renderSessions();
+    showPanel(panel);
     loadSessions();
+    // 侧栏下半部分跟着当前会话走，打开就能看到它的产物
+    openFiles(currentId || '');
   }
   function closePanel() {
     panel.hidden = true;
-    if (cfgPanel.hidden) scrim.hidden = true;
+    if (setPanel.hidden && pickPanel.hidden) scrim.hidden = true;
     confirmId = '';
     renamingId = '';
   }
@@ -1423,10 +1694,208 @@
     closeMenu();
   });
 
-  // ── 模型服务设置 ──────────────────────────────────────────
-  var cfgPanel = $('cfg'), cfgBase = $('cfg-base'), cfgKey = $('cfg-key'), cfgModel = $('cfg-model');
+  // ── 设置：外观 / 模型服务 / 审批 / 运行 / 存储 ────────────
+  var cfgBase = $('cfg-base'), cfgKey = $('cfg-key'), cfgModel = $('cfg-model');
   var cfgIn = $('cfg-in'), cfgCached = $('cfg-cached'), cfgOut = $('cfg-out');
   var cfgApproval = $('cfg-approval');
+
+  // 主色预设：浅色用深一点、深色用亮一点，同一个名字两种主题都好看
+  var ACCENTS = {
+    orange: { light: '#eb6c36', dark: '#ff8f63' },
+    blue: { light: '#2e6fd8', dark: '#8fb6f5' },
+    green: { light: '#2f7d5d', dark: '#5fce9b' },
+    violet: { light: '#7a5cd6', dark: '#b3a0f0' },
+    rose: { light: '#d64570', dark: '#ff8fa8' },
+    slate: { light: '#4f5d75', dark: '#b6bbc8' }
+  };
+  var ACCENT_NAMES = { orange: '橙', blue: '蓝', green: '绿', violet: '紫', rose: '玫瑰', slate: '石板' };
+
+  function hexRgb(hex) {
+    return [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
+  }
+  function accentHex(name, theme) {
+    if (/^#[0-9a-f]{6}$/i.test(name || '')) return String(name).toLowerCase();
+    var p = ACCENTS[name] || ACCENTS.orange;
+    return theme === 'dark' ? p.dark : p.light;
+  }
+
+  /** 深浅色 + 主色一次上上去：颜色全走 CSS 变量，换主题不用重画界面。 */
+  function applyAppearance(theme, accent, quiet) {
+    appearance.theme = theme === 'dark' ? 'dark' : 'light';
+    appearance.accent = accent || 'orange';
+    var dark = appearance.theme === 'dark';
+    if (dark) document.documentElement.setAttribute('data-theme', 'dark');
+    else document.documentElement.removeAttribute('data-theme');
+    var hex = accentHex(appearance.accent, appearance.theme);
+    var rgb = hexRgb(hex);
+    var st = document.documentElement.style;
+    st.setProperty('--accent', hex);
+    st.setProperty('--accent-tint', 'rgba(' + rgb.join(',') + ',' + (dark ? 0.16 : 0.09) + ')');
+    st.setProperty('--accent-line', 'rgba(' + rgb.join(',') + ',' + (dark ? 0.6 : 0.55) + ')');
+    var lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
+    st.setProperty('--on-accent', lum > 0.62 ? '#1a1207' : '#ffffff');
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', dark ? '#16171a' : '#f5f5f5');
+    try {
+      localStorage.setItem('mini-theme', appearance.theme);
+      localStorage.setItem('mini-accent', appearance.accent);
+    } catch (e) { /* 隐私模式下存不了就算了 */ }
+    if (!quiet) { lookTouched++; syncAppearance(); queueLookSave(); }
+  }
+
+  /** 把当前外观画回设置面板里的开关和色板。 */
+  function syncAppearance() {
+    if (!setThemeBox) return;
+    Array.prototype.forEach.call(setThemeBox.querySelectorAll('button'), function (b) {
+      b.classList.toggle('on', b.getAttribute('data-v') === appearance.theme);
+    });
+    setAccentBox.innerHTML = '';
+    Object.keys(ACCENTS).forEach(function (name) {
+      var b = node('button', 'swatch');
+      b.type = 'button';
+      b.title = ACCENT_NAMES[name] || name;
+      b.style.background = accentHex(name, appearance.theme);
+      if (appearance.accent === name) b.classList.add('on');
+      b.addEventListener('click', function () {
+        setAccentHex.value = '';
+        applyAppearance(appearance.theme, name);
+      });
+      setAccentBox.appendChild(b);
+    });
+    setAccentHex.value = /^#[0-9a-f]{6}$/i.test(appearance.accent) ? appearance.accent : '';
+    setAccentHex.placeholder = accentHex('orange', appearance.theme);
+  }
+
+  Array.prototype.forEach.call(setThemeBox.querySelectorAll('button'), function (b) {
+    b.addEventListener('click', function () { applyAppearance(b.getAttribute('data-v'), appearance.accent); });
+  });
+  setAccentHex.addEventListener('input', function () {
+    var v = setAccentHex.value.trim();
+    if (/^#[0-9a-f]{6}$/i.test(v)) applyAppearance(appearance.theme, v.toLowerCase());
+  });
+
+  // 外观改完就存：颜色这种东西点了立刻变样，不该再要求人去点「保存」。
+  // 存失败就退回上一次存住的样子，并说明原因，别让人以为存上了。
+  var lookTimer = null, savedLook = null;
+  function queueLookSave() {
+    if (lookTimer) clearTimeout(lookTimer);
+    lookTimer = setTimeout(flushLookSave, 250);
+  }
+  function flushLookSave() {
+    lookTimer = null;
+    var body = { theme: appearance.theme, accent: appearance.accent };
+    if (savedLook && savedLook.theme === body.theme && savedLook.accent === body.accent) return;
+    var prev = savedLook;
+    api('/api/settings', body).then(function (r) {
+      if (!r.ok) {
+        addNotice('外观没存上：' + ((r.data && r.data.error) || '未知原因'), true);
+        if (prev) {
+          savedLook = prev;
+          appearance.theme = prev.theme;
+          appearance.accent = prev.accent;
+          applyAppearance(prev.theme, prev.accent, true);
+          syncAppearance();
+        }
+        return;
+      }
+      savedLook = body;
+      settingsNow = r.data;
+    });
+  }
+
+  // 分页签：一屏一节，不用一路滚
+  var setTabsBox = $('set-tabs');
+  var setBodyBox = $('set-body');
+  var lastSetTab = 'look';
+  function showSetTab(name) {
+    lastSetTab = name || 'look';
+    Array.prototype.forEach.call(setTabsBox.querySelectorAll('button'), function (b) {
+      b.classList.toggle('on', b.getAttribute('data-tab') === name);
+    });
+    Array.prototype.forEach.call(setBodyBox.querySelectorAll('.set-sec[data-tab]'), function (sec) {
+      sec.classList.toggle('on', sec.getAttribute('data-tab') === name);
+    });
+    setBodyBox.scrollTop = 0;
+  }
+  setTabsBox.addEventListener('click', function (e) {
+    var b = e.target.closest ? e.target.closest('button[data-tab]') : null;
+    if (!b) return;
+    showSetTab(b.getAttribute('data-tab'));
+  });
+
+  // 数字项：界面留空就不提交，服务端保留原值
+  var SET_FIELDS = [
+    ['set-approval-timeout', 'approvalTimeout'],
+    ['set-max-steps', 'maxSteps'],
+    ['set-compact', 'compactTokens'],
+    ['set-keep', 'keepRounds'],
+    ['set-nudge', 'nudgeAfterReadonly'],
+    ['set-filter-min', 'filterMinTokens'],
+    ['set-filter-calls', 'filterMaxCalls']
+  ];
+
+  function currentSettings() {
+    var out = { theme: appearance.theme, accent: appearance.accent };
+    SET_FIELDS.forEach(function (pair) {
+      var v = $(pair[0]).value.trim();
+      if (v !== '') out[pair[1]] = v;
+    });
+    out.filterOff = $('set-filter').value === 'off';
+    out.visionModel = $('set-vision').value.trim();
+    return out;
+  }
+
+  function fillSettings(p) {
+    settingsNow = p || {};
+    var s = settingsNow.settings || {};
+    SET_FIELDS.forEach(function (pair) {
+      $(pair[0]).value = s[pair[1]] == null ? '' : s[pair[1]];
+    });
+    $('set-filter').value = s.filterOff ? 'off' : 'on';
+    $('set-vision').value = s.visionModel || '';
+    $('set-vision').placeholder = (settingsNow.vision && settingsNow.vision.effective) || '';
+
+    // 被环境变量钉住的项要说出来，否则界面改了没反应会以为坏了
+    var pinned = [];
+    var sources = settingsNow.sources || {};
+    Object.keys(sources).forEach(function (k) { if (sources[k] === 'env') pinned.push(k); });
+    if (pinned.length) {
+      setEnvNote.hidden = false;
+      setEnvNote.textContent = '这些项正被环境变量覆盖，改了界面也不生效：' + pinned.join('、');
+    } else {
+      setEnvNote.hidden = true;
+    }
+
+    var paths = settingsNow.paths || {};
+    setPaths.innerHTML = '';
+    [['启动目录', paths.cwd], ['工作区', paths.workspace], ['笔记本', paths.notebook], ['记忆', paths.memory], ['设置与会话', paths.mini]].forEach(function (pair) {
+      if (!pair[1]) return;
+      var line = node('div');
+      line.textContent = pair[0] + '：' + pair[1];
+      setPaths.appendChild(line);
+    });
+    var srv = settingsNow.server || {};
+    var line2 = node('div');
+    line2.textContent = '服务：' + (srv.host || '127.0.0.1') + ':' + (srv.port || '') + (srv.token ? '（带 token）' : '');
+    setPaths.appendChild(line2);
+
+    syncApproval();
+    syncAppearance();
+  }
+
+  function loadSettings() {
+    var touched = lookTouched;
+    return api('/api/settings').then(function (r) {
+      if (!r.ok) { addNotice('读不到设置：' + ((r.data && r.data.error) || '未知原因'), true); return; }
+      var s = r.data.settings || {};
+      // 请求期间手动改过外观：以手动选的为准，别用回来的旧值覆盖
+      if (lookTouched === touched) {
+        applyAppearance(s.theme || appearance.theme, s.accent || appearance.accent, true);
+        savedLook = { theme: appearance.theme, accent: appearance.accent };
+      }
+      fillSettings(r.data);
+    });
+  }
 
   function loadPricing() {
     api('/api/pricing').then(function (r) {
@@ -1435,59 +1904,124 @@
       cfgIn.value = p ? p.in : '';
       cfgCached.value = p ? p.cached : '';
       cfgOut.value = p ? p.out : '';
+      pricingState = { in: cfgIn.value.trim(), cached: cfgCached.value.trim(), out: cfgOut.value.trim() };
     });
   }
 
-  function openCfg() {
-    closeMenu();
-    panel.hidden = true;
-    confirmId = '';
-    renamingId = '';
-    cfgPanel.hidden = false;
-    scrim.hidden = false;
+  function loadProvider() {
     api('/api/provider').then(function (r) {
-      if (!r.ok) { addNotice('读不到服务配置：' + (r.data.error || '未知原因'), true); return; }
+      if (!r.ok) { addNotice('读不到服务配置：' + ((r.data && r.data.error) || '未知原因'), true); return; }
       var i = r.data.info || {};
       cfgBase.value = i.baseURL || '';
       cfgModel.value = i.model || '';
       cfgKey.value = '';
       cfgKey.placeholder = i.key || '';
+      providerState = { baseURL: cfgBase.value.trim(), model: cfgModel.value.trim() };
     });
+  }
+
+  function openSettings() {
+    closeMenu();
+    confirmId = '';
+    renamingId = '';
+    setHint.textContent = '外观和审批档位点了就存，其余改完点保存';
+    showSetTab(lastSetTab);
+    showPanel(setPanel);
+    loadSettings();
+    loadProvider();
     loadPricing();
-    syncApproval();
   }
 
-  function closeCfg() {
-    if (!cfgPanel || cfgPanel.hidden) return;
-    cfgPanel.hidden = true;
-    if (panel.hidden) scrim.hidden = true;
+  function closeSettings() {
+    setPanel.hidden = true;
+    if (panel.hidden && pickPanel.hidden) scrim.hidden = true;
   }
 
-  $('cfg-open').addEventListener('click', openCfg);
-  $('cfg-close').addEventListener('click', closeCfg);
-  $('cfg-save').addEventListener('click', function () {
-    var body = { baseURL: cfgBase.value.trim(), apiKey: cfgKey.value.trim(), model: cfgModel.value.trim() };
-    api('/api/provider', body).then(function (r) {
-      if (!r.ok) { addNotice('保存失败：' + (r.data.error || '未知原因'), true); return; }
-      cfgKey.value = '';
-      if (r.data.info) cfgKey.placeholder = r.data.info.key || '';
-      if (r.data.state) applyState(r.data.state);
-      closeCfg();
-      addNotice('已保存');
-      loadModels();
-    });
-  });
+  $('cfg-open').addEventListener('click', openSettings);
+  $('settings-btn').addEventListener('click', openSettings);
+  $('set-close').addEventListener('click', closeSettings);
 
-  $('cfg-price-save').addEventListener('click', function () {
-    var empty = cfgIn.value.trim() === '' && cfgCached.value.trim() === '' && cfgOut.value.trim() === '';
-    var price = empty ? null : { in: cfgIn.value.trim(), cached: cfgCached.value.trim(), out: cfgOut.value.trim() };
-    api('/api/pricing', { model: currentModel, price: price }).then(function (r) {
-      if (!r.ok) { addNotice('单价保存失败：' + (r.data.error || '未知原因'), true); return; }
-      if (r.data.usage) renderUsage(r.data.usage);
-      addNotice(empty ? '已清除单价' : '单价已保存');
-    });
-  });
+  // 一个「保存」管全部：模型服务 → 单价 → 运行参数，只提交改过的，按顺序发。
+  // 外观和审批档位是点了就存，不看这个按钮。
+  var providerState = { baseURL: '', model: '' };
+  var pricingState = { in: '', cached: '', out: '' };
 
+  function saveEverything() {
+    var base = cfgBase.value.trim(), key = cfgKey.value.trim(), model = cfgModel.value.trim();
+    var price = { in: cfgIn.value.trim(), cached: cfgCached.value.trim(), out: cfgOut.value.trim() };
+    var jobs = [];
+
+    if (key || base !== providerState.baseURL || model !== providerState.model) {
+      jobs.push(function () {
+        return api('/api/provider', { baseURL: base, apiKey: key, model: model }).then(function (r) {
+          if (!r.ok) throw new Error('模型服务 ' + ((r.data && r.data.error) || '未知原因'));
+          cfgKey.value = '';
+          if (r.data.info) {
+            cfgKey.placeholder = r.data.info.key || '';
+            providerState = { baseURL: r.data.info.baseURL || base, model: r.data.info.model || model };
+          }
+          if (r.data.state) applyState(r.data.state);
+          loadModels();
+        });
+      });
+    }
+
+    if (price.in !== pricingState.in || price.cached !== pricingState.cached || price.out !== pricingState.out) {
+      jobs.push(function () {
+        var empty = !price.in && !price.cached && !price.out;
+        return api('/api/pricing', { model: currentModel, price: empty ? null : price }).then(function (r) {
+          if (!r.ok) throw new Error('单价 ' + ((r.data && r.data.error) || '未知原因'));
+          pricingState = price;
+          if (r.data.usage) renderUsage(r.data.usage);
+        });
+      });
+    }
+
+    jobs.push(function () {
+      var touched = lookTouched;
+      return api('/api/settings', currentSettings()).then(function (r) {
+        if (!r.ok) throw new Error(((r.data && r.data.error) || '未知原因'));
+        var s = r.data.settings || {};
+        // 保存的路上又点了外观：以刚点的为准
+        if (lookTouched === touched) {
+          savedLook = { theme: s.theme || appearance.theme, accent: s.accent || appearance.accent };
+          applyAppearance(savedLook.theme, savedLook.accent, true);
+        }
+        fillSettings(r.data);
+      });
+    });
+
+    setHint.textContent = '保存中…';
+    var i = 0;
+    function next() {
+      if (i >= jobs.length) {
+        setHint.textContent = '已保存';
+        addNotice('设置已保存');
+        return;
+      }
+      jobs[i++]().then(next, function (err) {
+        var msg = (err && err.message) || '未知原因';
+        setHint.textContent = '没存上：' + msg;
+        addNotice('设置保存失败：' + msg, true);
+      });
+    }
+    next();
+  }
+
+  $('set-save').addEventListener('click', saveEverything);
+
+  $('set-reset').addEventListener('click', function () {
+    var d = (settingsNow && settingsNow.defaults) || {};
+    applyAppearance(d.theme || 'light', d.accent || 'orange', true);
+    fillSettings({
+      settings: d,
+      sources: {},
+      paths: (settingsNow && settingsNow.paths) || {},
+      server: (settingsNow && settingsNow.server) || {},
+      vision: (settingsNow && settingsNow.vision) || {}
+    });
+    setHint.textContent = '已填回默认值，点保存才生效';
+  });
   cfgApproval.addEventListener('change', function () {
     var mode = cfgApproval.value;
     api('/api/approval', { mode: mode }).then(function (r) {
@@ -1536,36 +2070,297 @@
     endTitleEdit(true);
   });
 
+  // ── 产物文件浏览 ──────────────────────────────────────────
+  var filesSession = '';
+  var filesRel = '';
+
+  // 文件区现在是侧栏的下半部分，切会话不再换面板
+  function openFiles(id) {
+    filesSession = id || currentId || '';
+    filesRel = '';
+    filesView.hidden = true;
+    filesView.innerHTML = '';
+    filesDl.hidden = true;
+    if (!filesSession) {
+      filesNote.textContent = '先选一个会话';
+      filesPathEl.innerHTML = '';
+      filesList.innerHTML = '<div class="s-empty">没有可看的会话</div>';
+      return;
+    }
+    loadFiles();
+  }
+
+  function fileUrl(rel, raw, dl) {
+    return withToken('/api/file?session=' + encodeURIComponent(filesSession) +
+      '&path=' + encodeURIComponent(rel) + (raw ? '&raw=1' : '') + (dl ? '&dl=1' : ''));
+  }
+
+  function joinRel(base, name) { return base ? base + '/' + name : name; }
+
+  function sizeText(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1).replace(/\.0$/, '') + ' KB';
+    return (n / 1048576).toFixed(1).replace(/\.0$/, '') + ' MB';
+  }
+
+  function renderFilesPath(root) {
+    filesPathEl.innerHTML = '';
+    var rootName = String(root).split(/[\\/]/).filter(Boolean).pop() || String(root);
+    var parts = [{ label: rootName, rel: '' }];
+    var acc = '';
+    String(filesRel || '').split('/').filter(Boolean).forEach(function (seg) {
+      acc = acc ? acc + '/' + seg : seg;
+      parts.push({ label: seg, rel: acc });
+    });
+    parts.forEach(function (p, i) {
+      if (i) {
+        var sep = node('span', 'sep');
+        sep.textContent = '\u203A';
+        filesPathEl.appendChild(sep);
+      }
+      if (i === parts.length - 1) {
+        var b = node('b');
+        b.textContent = p.label;
+        filesPathEl.appendChild(b);
+        return;
+      }
+      var c = node('button', 'crumb');
+      c.type = 'button';
+      c.textContent = p.label;
+      c.addEventListener('click', function () { filesRel = p.rel; filesView.hidden = true; loadFiles(); });
+      filesPathEl.appendChild(c);
+    });
+    filesPathEl.title = String(root) + (filesRel ? '\\' + filesRel.split('/').join('\\') : '');
+  }
+
+  function fileRow(e) {
+    var row = node('button', 'file-row' + (e.dir ? ' dir' : ''));
+    row.type = 'button';
+    row.title = e.name;
+    var icon = node('span', 'f-icon');
+    icon.textContent = e.dir ? '\u25B8' : '\u00B7';
+    var name = node('span', 'f-name');
+    name.textContent = e.name;
+    var meta = node('span', 'f-meta');
+    meta.textContent = e.dir ? '目录' : sizeText(e.size);
+    row.appendChild(icon);
+    row.appendChild(name);
+    row.appendChild(meta);
+    row.addEventListener('click', function () {
+      if (e.dir) {
+        filesRel = joinRel(filesRel, e.name);
+        filesView.hidden = true;
+        loadFiles();
+        return;
+      }
+      previewFile(joinRel(filesRel, e.name));
+    });
+    return row;
+  }
+
+  function loadFiles() {
+    filesList.innerHTML = '<div class="s-empty">读取中…</div>';
+    api('/api/files?session=' + encodeURIComponent(filesSession) + '&path=' + encodeURIComponent(filesRel)).then(function (r) {
+      filesList.innerHTML = '';
+      if (!r.ok) {
+        var bad = node('div', 's-empty');
+        bad.textContent = (r.data && r.data.error) || '读不到目录';
+        filesList.appendChild(bad);
+        return;
+      }
+      renderFilesPath(r.data.workDir || '');
+      var own = null;
+      sessionData.forEach(function (x) { if (x.id === filesSession) own = x; });
+      var dirName = r.data.workDir ? String(r.data.workDir).split(/[\\/]/).filter(Boolean).pop() : '默认存储（按天）';
+      filesNote.textContent = (own && own.title ? own.title : '（未命名）') + ' · ' + dirName;
+      filesNote.title = r.data.workDir || '';
+      if (!r.data.entries.length) {
+        var empty = node('div', 's-empty');
+        empty.textContent = '这个目录还是空的';
+        filesList.appendChild(empty);
+        return;
+      }
+      r.data.entries.forEach(function (e) { filesList.appendChild(fileRow(e)); });
+    });
+  }
+
+  function previewHead(name, note) {
+    var h = node('h4');
+    var nm = node('span');
+    nm.textContent = name;
+    h.appendChild(nm);
+    if (note) {
+      var n = node('span', 'f-note');
+      n.textContent = note;
+      h.appendChild(n);
+    }
+    return h;
+  }
+
+  function setFilesDl(rel) {
+    filesDl.hidden = false;
+    filesDl.href = fileUrl(rel, true, true);
+    filesDl.setAttribute('download', '');
+  }
+
+  function previewFile(rel) {
+    var name = rel.split('/').pop();
+    filesView.hidden = false;
+    if (/\.(png|jpe?g|gif|webp|bmp|svg|ico)$/i.test(rel)) {
+      filesView.innerHTML = '';
+      filesView.appendChild(previewHead(name, '图片'));
+      var img = document.createElement('img');
+      img.src = fileUrl(rel, true, false);
+      img.alt = name;
+      filesView.appendChild(img);
+      setFilesDl(rel);
+      return;
+    }
+    filesView.innerHTML = '';
+    filesView.appendChild(previewHead(name, ''));
+    var pending = node('div', 'cfg-note');
+    pending.textContent = '读取中…';
+    filesView.appendChild(pending);
+    api('/api/file?session=' + encodeURIComponent(filesSession) + '&path=' + encodeURIComponent(rel)).then(function (r) {
+      filesView.innerHTML = '';
+      if (!r.ok) {
+        filesView.appendChild(previewHead(name, (r.data && r.data.error) || '读不到文件'));
+        return;
+      }
+      var d = r.data;
+      filesView.appendChild(previewHead(name, sizeText(d.size) + (d.truncated ? ' · 只显示开头' : '') + (d.binary ? ' · 二进制' : '')));
+      if (d.binary) {
+        var tip = node('div', 'cfg-note');
+        tip.textContent = '二进制文件，点右上角「下载」用本机程序打开。';
+        filesView.appendChild(tip);
+      } else {
+        var pre = node('pre', 'file-text');
+        pre.textContent = d.text || '（空文件）';
+        filesView.appendChild(pre);
+      }
+      setFilesDl(rel);
+    });
+  }
+
+
+  // ── 选工作目录 ────────────────────────────────────────────
+  var pickPath = '', pickHome = '', pickCwdDir = '';
+
+  function openPick() {
+    showPanel(pickPanel);
+    loadPick('');
+  }
+
+  function closePick() {
+    pickPanel.hidden = true;
+    if (panel.hidden && setPanel.hidden) scrim.hidden = true;
+  }
+
+  function joinWin(base, name) { return String(base).replace(/[\\/]+$/, '') + '\\' + name; }
+
+  function renderPickPath() {
+    var parts = String(pickPath).split(/[\\/]/).filter(Boolean);
+    pickPathEl.innerHTML = '';
+    var acc = '';
+    parts.forEach(function (seg, i) {
+      acc = acc ? acc + '\\' + seg : seg;
+      if (i) {
+        var sep = node('span', 'sep');
+        sep.textContent = '\u203A';
+        pickPathEl.appendChild(sep);
+      }
+      if (i === parts.length - 1) {
+        var b = node('b');
+        b.textContent = seg;
+        pickPathEl.appendChild(b);
+        return;
+      }
+      var target = /^[A-Za-z]:$/.test(acc) ? acc + '\\' : acc;
+      var c = node('button', 'crumb');
+      c.type = 'button';
+      c.textContent = seg;
+      c.addEventListener('click', function () { loadPick(target); });
+      pickPathEl.appendChild(c);
+    });
+  }
+
+  function loadPick(p) {
+    pickList.innerHTML = '<div class="s-empty">读取中…</div>';
+    api('/api/browse' + (p ? '?path=' + encodeURIComponent(p) : '')).then(function (r) {
+      pickList.innerHTML = '';
+      if (!r.ok) {
+        var bad = node('div', 's-empty');
+        bad.textContent = (r.data && r.data.error) || '读不到这个文件夹';
+        pickList.appendChild(bad);
+        return;
+      }
+      pickPath = r.data.path || '';
+      pickHome = r.data.home || pickHome;
+      pickCwdDir = r.data.cwd || pickCwdDir;
+      renderPickPath();
+      if (!r.data.dirs.length) {
+        var empty = node('div', 's-empty');
+        empty.textContent = '这里面没有子文件夹';
+        pickList.appendChild(empty);
+        return;
+      }
+      r.data.dirs.forEach(function (name) {
+        var row = node('button', 'file-row dir');
+        row.type = 'button';
+        var icon = node('span', 'f-icon');
+        icon.textContent = '\u25B8';
+        var nm = node('span', 'f-name');
+        nm.textContent = name;
+        row.appendChild(icon);
+        row.appendChild(nm);
+        row.addEventListener('click', function () { loadPick(joinWin(pickPath, name)); });
+        pickList.appendChild(row);
+      });
+    });
+  }
+
+  $('pick-close').addEventListener('click', closePick);
+  $('pick-up').addEventListener('click', function () {
+    api('/api/browse?path=' + encodeURIComponent(pickPath)).then(function (r) {
+      if (r.ok && r.data.parent && r.data.parent !== pickPath) loadPick(r.data.parent);
+    });
+  });
+  $('pick-home').addEventListener('click', function () { if (pickHome) loadPick(pickHome); });
+  $('pick-cwd').addEventListener('click', function () { if (pickCwdDir) loadPick(pickCwdDir); });
+  $('pick-default').addEventListener('click', function () { createSession(''); });
+  $('pick-use').addEventListener('click', function () { if (pickPath) createSession(pickPath); });
+
   // ── 新建 ──────────────────────────────────────────────────
-  function newSession() {
-    api('/api/new', {}).then(function (r) {
-      if (!r.ok) { addNotice('新建失败：' + (r.data.error || '未知原因'), true); return; }
-      closePanel();
+  // keepPanel=true 是组头上那个「+」：建完留在侧栏里，好接着看新会话的目录
+  function createSession(workDir, keepPanel) {
+    api('/api/new', { workDir: workDir || '' }).then(function (r) {
+      if (!r.ok) { addNotice('新建失败：' + ((r.data && r.data.error) || '未知原因'), true); return; }
       applyState(r.data.state);
       log.innerHTML = '';
+      loadHistory();
+      closePick();
+      if (keepPanel) {
+        loadSessions();
+        openFiles(currentId || '');
+      } else {
+        closePanel();
+      }
       input.focus();
     });
   }
 
   $('sessions-btn').addEventListener('click', openPanel);
   $('panel-close').addEventListener('click', closePanel);
-  $('panel-new').addEventListener('click', newSession);
-  scrim.addEventListener('click', function () { closePanel(); closeCfg(); });
-
-  // ── 主题 ──────────────────────────────────────────────────
-  var themeBtn = $('theme-btn');
-  function setTheme(t) {
-    if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
-    else document.documentElement.removeAttribute('data-theme');
-    try { localStorage.setItem('mini-theme', t); } catch (e) { /* 隐私模式下存不了就算了 */ }
-    var m = document.querySelector('meta[name="theme-color"]');
-    if (m) m.setAttribute('content', t === 'dark' ? '#16171a' : '#f5f5f5');
-  }
-  themeBtn.addEventListener('click', function () {
-    setTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
-  });
+  // 新建默认走默认存储，不再每次都先弹目录树；要挑目录有单独的入口
+  $('panel-new').addEventListener('click', function () { createSession(''); });
+  $('panel-pick').addEventListener('click', openPick);
+  scrim.addEventListener('click', hidePanels);
 
   // ── 启动 ──────────────────────────────────────────────────
+  // 先按 localStorage 上过色了（首屏脚本），这里拿服务端的设置覆盖一次：
+  // 换浏览器打开时外观跟上一次保存的一致。
+  loadSettings();
   api('/api/state').then(function (r) { if (r.ok) applyState(r.data); });
   loadHistory();
   autosize();

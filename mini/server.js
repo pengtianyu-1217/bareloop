@@ -11,7 +11,9 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { Agent } from './agent.js';
-import { loadConfig, listModels, readSavedModel, readProviderOverride, saveProviderOverride, saveModel, readPricing, savePricing } from './config.js';
+import { loadConfig, listModels, readSavedModel, readProviderOverride, saveProviderOverride, saveModel, readPricing, savePricing, readApproval } from './config.js';
+import { readSettings, saveSettings, limits, DEFAULTS } from './settings.js';
+import { visionModel } from './vision.js';
 import { exists, briefOf } from './util.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -207,6 +209,7 @@ async function state(a) {
     cwd,
     day: a.day,
     dir: a.workDir,
+    dirKind: a.session.meta?.workDir ? 'custom' : 'default',
     running: runs.has(sid),
     queued: queueOf(sid).length,
     usage: a.usage(),
@@ -337,6 +340,119 @@ async function readJson(req) {
   } catch {
     throw new Error('请求体不是合法 JSON');
   }
+}
+
+/** 新建会话时指定的工作目录：必须是绝对路径，不存在就建出来。 */
+async function pickWorkDir(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { ok: true, dir: '' }; // 空 = 用默认存储
+  if (!path.isAbsolute(s)) return { ok: false, error: '工作目录要给绝对路径，例如 E:\\某个项目' };
+  const dir = path.resolve(s);
+  try {
+    const st = await fs.stat(dir);
+    if (!st.isDirectory()) return { ok: false, error: dir + ' 是个文件，不是文件夹' };
+  } catch {
+    try {
+      await fs.mkdir(dir, { recursive: true });
+    } catch (err) {
+      return { ok: false, error: '建不了这个文件夹：' + (err?.message || String(err)) };
+    }
+  }
+  return { ok: true, dir };
+}
+
+/** 文件夹选择器：只列子目录。选的是工作目录，不是看里面有什么文件。 */
+async function listDirs(raw) {
+  const dir = path.resolve(String(raw || '').trim() || cwd);
+  const st = await fs.stat(dir).catch(() => null);
+  if (!st || !st.isDirectory()) return { ok: false, error: '没有这个文件夹：' + dir };
+  const ents = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+  const dirs = ents
+    .filter((e) => e.isDirectory())
+    .map((e) => e.name)
+    .sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
+  return { ok: true, path: dir, parent: path.dirname(dir), dirs, cwd, home: os.homedir() };
+}
+
+/** 把相对路径解析到 root 里面；越界（../ 或绝对路径）返回 null。 */
+function resolveInside(root, rel) {
+  const base = path.resolve(root || '.');
+  const target = path.resolve(base, String(rel == null ? '' : rel));
+  if (target !== base && !target.startsWith(base + path.sep)) return null;
+  return target;
+}
+
+const RAW_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.pdf': 'application/pdf',
+  '.zip': 'application/zip',
+  '.mp4': 'video/mp4',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+};
+
+/** 文件列表：目录在前；条目太多就截断，别把面板卡死。 */
+async function listFiles(root, rel) {
+  const target = resolveInside(root, rel);
+  if (!target) return { ok: false, error: '路径越界' };
+  const st = await fs.stat(target).catch(() => null);
+  if (!st) return { ok: false, error: '没有这个路径' };
+  if (!st.isDirectory()) return { ok: false, error: '这是个文件，不是目录' };
+  const ents = await fs.readdir(target, { withFileTypes: true }).catch(() => []);
+  const entries = [];
+  for (const e of ents.slice(0, 400)) {
+    const info = await fs.stat(path.join(target, e.name)).catch(() => null);
+    entries.push({
+      name: e.name,
+      dir: e.isDirectory(),
+      size: info?.size || 0,
+      mtime: info?.mtime ? info.mtime.toISOString() : '',
+    });
+  }
+  entries.sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name, 'zh-Hans-CN') : a.dir ? -1 : 1));
+  return { ok: true, root: path.resolve(root), abs: target, path: String(rel || ''), entries };
+}
+
+/** 只读文件开头这么多字节：预览大文件不用整份读进内存。 */
+async function readHead(file, limit) {
+  const fh = await fs.open(file, 'r');
+  try {
+    const buf = Buffer.alloc(limit);
+    const { bytesRead } = await fh.read(buf, 0, limit, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
+}
+
+/** 设置面板要的全部状态：文件里的值、生效值、每一项的来源、路径。 */
+function settingsPayload() {
+  const saved = readSettings(MINI_DIR);
+  const eff = limits(MINI_DIR);
+  return {
+    ok: true,
+    settings: saved,
+    effective: eff,
+    sources: eff.sources || {},
+    defaults: DEFAULTS,
+    approval: readApproval(MINI_DIR),
+    vision: { effective: visionModel(MINI_DIR) },
+    paths: {
+      cwd,
+      workspace: path.join(cwd, 'workspace'),
+      notebook: path.join(cwd, 'notebook'),
+      memory: path.join(cwd, 'memory'),
+      mini: MINI_DIR,
+    },
+    server: { port: PORT, host: HOST, token: Boolean(TOKEN) },
+  };
 }
 
 async function openEvents(req, res) {
@@ -509,8 +625,11 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && p === '/api/new') {
       // 新建会话就是另起一个 Agent：老会话的实例留在表里，随时能切回去接着干
+      const body = await readJson(req);
+      const picked = await pickWorkDir(body.workDir);
+      if (!picked.ok) return json(res, { ok: false, error: picked.error }, 400);
       const a = newAgent();
-      await a.startNew();
+      await a.startNew(picked.dir);
       wire(a);
       agents.set(a.session.id, a);
       focused = a.session.id;
@@ -572,13 +691,28 @@ const server = http.createServer(async (req, res) => {
       queues.delete(target);
       let st;
       if (focused === target) {
-        // 删的正是界面盯着的那个：另开一个，别让界面指向已经不存在的会话
-        const fresh = newAgent();
-        await fresh.startNew();
-        wire(fresh);
-        agents.set(fresh.session.id, fresh);
-        focused = fresh.session.id;
-        st = await state(fresh);
+        // 删的正是界面盯着的那个：先退回列表里最近的那个会话，
+        // 一个都不剩才另开新的。否则删一个又冒一个，数量看着没变。
+        let next = null;
+        const rest = (await a.session.list()).filter((s) => s.id !== target);
+        if (rest.length) {
+          try {
+            next = await agentOf(rest[0].id);
+          } catch {
+            next = null; // 那个会话读不出来，就当没有，落到下面新建
+          }
+        }
+        if (next) {
+          focused = next.session.id;
+          st = await state(next);
+        } else {
+          const fresh = newAgent();
+          await fresh.startNew();
+          wire(fresh);
+          agents.set(fresh.session.id, fresh);
+          focused = fresh.session.id;
+          st = await state(fresh);
+        }
       } else {
         st = await state(a);
       }
@@ -603,6 +737,76 @@ const server = http.createServer(async (req, res) => {
       const st = a ? await state(a) : null;
       emit({ type: 'provider', session: focused, info: providerInfo(), state: st });
       return json(res, { ok: true, info: providerInfo(), state: st });
+    }
+
+    // ── 设置 ────────────────────────────────────────────────────
+    if (p === '/api/settings' && req.method === 'GET') {
+      return json(res, settingsPayload());
+    }
+
+    if (p === '/api/settings' && req.method === 'POST') {
+      const body = await readJson(req);
+      const r = saveSettings(MINI_DIR, body || {});
+      if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
+      // 运行参数立刻落到每个会话的实例上：下一轮就用新值，不用重启进程
+      for (const a of agents.values()) a.applySettings();
+      emit({ type: 'settings', session: focused, settings: r.settings, effective: limits(MINI_DIR) });
+      return json(res, settingsPayload());
+    }
+
+    // 文件夹选择器：只列子目录，给「新建会话」挑工作目录用
+    if (p === '/api/browse' && req.method === 'GET') {
+      const r = await listDirs(url.searchParams.get('path'));
+      if (!r.ok) return json(res, r, 400);
+      return json(res, r);
+    }
+
+    // 会话产物目录：列这个会话工作目录下的文件
+    if (p === '/api/files' && req.method === 'GET') {
+      const a = await takeAgent(res, askedSession(url));
+      if (!a) return;
+      const r = await listFiles(a.workDir, url.searchParams.get('path') || '');
+      if (!r.ok) return json(res, { ...r, workDir: a.workDir }, 400);
+      return json(res, { ...r, workDir: a.workDir });
+    }
+
+    // 单个文件：默认回文本预览，raw=1 回原始字节（图片、下载）
+    if (p === '/api/file' && req.method === 'GET') {
+      const a = await takeAgent(res, askedSession(url));
+      if (!a) return;
+      const rel = url.searchParams.get('path') || '';
+      const target = resolveInside(a.workDir, rel);
+      if (!target) return json(res, { ok: false, error: '路径越界' }, 400);
+      const st = await fs.stat(target).catch(() => null);
+      if (!st || !st.isFile()) return json(res, { ok: false, error: '没有这个文件' }, 404);
+      const ext = path.extname(target).toLowerCase();
+      if (url.searchParams.get('raw') === '1') {
+        const buf = await fs.readFile(target);
+        const ascii = path.basename(target).replace(/[^\w.\-]/g, '_');
+        res.writeHead(200, {
+          'Content-Type': RAW_MIME[ext] || 'application/octet-stream',
+          'Content-Length': buf.length,
+          'Cache-Control': 'no-store',
+          'Content-Disposition':
+            (url.searchParams.get('dl') === '1' ? 'attachment' : 'inline') +
+            '; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(path.basename(target)),
+        });
+        return res.end(buf);
+      }
+      // 预览只读开头 200 KB；二进制只回结论，不回内容
+      const LIMIT = 200 * 1024;
+      const head = st.size > LIMIT ? await readHead(target, LIMIT) : await fs.readFile(target);
+      const binary = head.includes(0);
+      return json(res, {
+        ok: true,
+        name: path.basename(target),
+        path: rel,
+        size: st.size,
+        mtime: st.mtime.toISOString(),
+        binary,
+        truncated: st.size > LIMIT,
+        text: binary ? '' : head.toString('utf8'),
+      });
     }
 
     if (p === '/' || p === '/index.html') return serveUi(res);

@@ -4,6 +4,7 @@
  * 想换模型：设 MINI_VISION_MODEL，或在 .mini/vision 里写一个模型名。
  */
 import { execFile } from 'node:child_process';
+import { readSettings } from './settings.js';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -29,10 +30,12 @@ export function isImage(file) {
   return Boolean(MIME[path.extname(String(file)).toLowerCase()]);
 }
 
-/** 视觉模型名：环境变量优先，其次 .mini/vision，最后用默认值。 */
+/** 视觉模型名：环境变量 > 设置面板（settings.json）> .mini/vision > 默认值。 */
 export function visionModel(miniDir) {
   const env = String(process.env.MINI_VISION_MODEL || '').trim();
   if (env) return env;
+  const fromSettings = String(readSettings(miniDir).visionModel || '').trim();
+  if (fromSettings) return fromSettings;
   try {
     const saved = String(fs.readFileSync(path.join(miniDir, 'vision'), 'utf8')).trim();
     if (saved) return saved;

@@ -111,12 +111,22 @@ export class SessionStore {
     await fs.writeFile(this.currentFile, this.id, 'utf8');
   }
 
-  async open(id) {
+  async open(id, { touchCurrent = true } = {}) {
     const { meta, events } = await readSession(path.join(this.dir, id + '.jsonl'), id);
     this.id = id;
     this.meta = meta;
     this.events = events;
-    await fs.writeFile(this.currentFile, id, 'utf8');
+    // touchCurrent=false：多会话并发时每个 Agent 都写一遍 .mini/current，那它就变成
+    // 「最后一个动的人赢」。这个指针只决定下次启动恢复到哪个会话，不该被后台会话改。
+    if (touchCurrent) await fs.writeFile(this.currentFile, id, 'utf8');
+  }
+
+  /**
+   * 只挪「下次启动恢复到哪个会话」这个指针，不重读文件。
+   * 界面切到某个会话时用它：会话内容已经在内存里，重新读一遍是白花。
+   */
+  async markCurrent() {
+    if (this.id) await fs.writeFile(this.currentFile, this.id, 'utf8');
   }
 
   async append(event) {

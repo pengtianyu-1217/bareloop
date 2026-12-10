@@ -690,6 +690,27 @@ async function tailOf(file, lines) {
   }
 }
 
+/**
+ * 给内核用：一轮开始时还在跑的后台任务，一句话一个。没有就返回空串。
+ * 任务能活过一轮，但下一轮的模型看不到这一点——不主动说，它就会当没这回事。
+ */
+export async function jobSummary(miniDir) {
+  const recs = await listJobs(miniDir);
+  const live = recs.filter((rec) => !rec.stopped && jobState(rec).running);
+  if (!live.length) return '';
+  const rows = live.map((rec) => {
+    const st = jobState(rec);
+    return rec.id + (rec.name ? '（' + rec.name + '）' : '') + ' 已跑 ' + st.elapsed + '，日志 ' + rec.log;
+  });
+  return (
+    '（后台任务还在跑，不影响这一步：' +
+    '\n' +
+    rows.join('\n') +
+    '\n' +
+    '要看输出用 job peek，要停用 job stop。）'
+  );
+}
+
 /** 起一个后台任务。stdio 直接落到文件描述符：管道会在父进程一走之后把子进程卡死。 */
 async function startJob({ base, miniDir, command, name }) {
   const id = 'j' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);

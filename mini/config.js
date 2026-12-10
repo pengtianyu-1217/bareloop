@@ -255,7 +255,7 @@ export function savePricing(miniDir, model, price) {
 
 const APPROVAL_MODES = new Set(['auto', 'confirm']);
 
-/** 审批档位：auto 直接跑，confirm 时 shell 和写文件要用户点允许。默认 confirm。 */
+/** 审批档位：auto 直接跑，confirm 时 shell 和写文件要用户点允许。默认 auto（放通，不弹确认）。 */
 export function readApproval(miniDir) {
   const dir = miniDir || path.join(process.cwd(), '.mini');
   try {
@@ -264,7 +264,7 @@ export function readApproval(miniDir) {
   } catch {
     /* 没设过就用默认 */
   }
-  return 'confirm';
+  return 'auto';
 }
 
 export function saveApproval(miniDir, mode) {

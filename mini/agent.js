@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { streamChat } from './llm.js';
-import { toolDefinitions, createTools } from './tools.js';
+import { toolDefinitions, createTools, jobSummary } from './tools.js';
 import { SessionStore, buildMessages, repair, estimateTokens, estimateText } from './session.js';
 import { trim, extract } from './filter.js';
 import { readIndex, appendEntries } from './memory.js';
@@ -182,14 +182,39 @@ export class Agent extends EventEmitter {
     return { day: this.day, dir: this.workDir };
   }
 
-  /** 启动时调用：建好目录，打开或新建会话。 */
-  async init() {
+  /** 建好三个目录：每个 Agent 独占一个会话，但目录是所有会话共用的。 */
+  async ensureDirs() {
     await fs.mkdir(this.workspaceDir, { recursive: true });
     await fs.mkdir(this.notebookDir, { recursive: true });
     await fs.mkdir(this.memoryDir, { recursive: true });
+  }
+
+  /** 启动时调用：建好目录，打开或新建会话。 */
+  async init() {
+    await this.ensureDirs();
     const info = await this.session.init();
     await this.prepare();
     return info;
+  }
+
+  /**
+   * 打开指定会话，不碰 .mini/current。
+   * 多会话下每个 Agent 只服务一个会话，这个指针该由「界面切到哪个」决定，
+   * 不能被后台刚醒过来的那个会话改掉。
+   */
+  async openSession(id) {
+    await this.ensureDirs();
+    await this.session.open(id, { touchCurrent: false });
+    await this.prepare();
+    return { id: this.session.id, title: this.session.title(), count: this.session.events.length, dir: this.workDir };
+  }
+
+  /** 另起一个新会话（多会话下也就是另起一个 Agent）。 */
+  async startNew() {
+    await this.ensureDirs();
+    await this.session.create({ model: this.config.model, cwd: this.cwd });
+    await this.prepare();
+    return this.session.id;
   }
 
   systemPrompt(summary) {
@@ -232,6 +257,11 @@ export class Agent extends EventEmitter {
     if (this.pendingNudge) {
       messages.push({ role: 'user', content: this.pendingNudge });
       this.pendingNudge = null;
+    }
+    // 同理：后台任务的提醒也只出现一次，不写进会话
+    if (this.pendingJobs) {
+      messages.push({ role: 'user', content: this.pendingJobs });
+      this.pendingJobs = null;
     }
     return messages;
   }
@@ -527,6 +557,8 @@ export class Agent extends EventEmitter {
 
   async run(text, { signal } = {}) {
     await this.prepare();
+    // 后台任务活过一轮，下一轮得知道它们在：只在开轮时算一次，别每步都查
+    this.pendingJobs = await jobSummary(this.session.miniDir);
     this.compactTried = false;
     this.filterCalls = 0;
     const runId = ++this.runSeq; // 一轮一个号：搜索预算、账本都按它分

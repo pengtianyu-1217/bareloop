@@ -196,9 +196,21 @@ export class Agent extends EventEmitter {
     // 一会话一本：路径只由会话 id 决定，跨天续做还是同一本，不用模型自己猜目录名。
     this.notebookName = sessionStamp(this.session.id) + '.md';
     this.notebookFile = path.join(this.notebookDir, this.notebookName);
-    this.notebookExists = await exists(this.notebookFile);
+    // notebookExists 故意不在这里重读。它进系统提示，写成 true 的下一轮 prompt 就变几个字，
+    // 整段前缀缓存作废：实测写完笔记本的下一轮第一步命中率从 95% 掉到 0%。
+    // 而"现在有没有内容"这件事模型自己写过就知道。会话开头算一次就冻结，见 freezeNotebookState。
     await fs.mkdir(this.workDir, { recursive: true }).catch(() => {});
     return { day: this.day, dir: this.workDir };
+  }
+
+  /**
+   * 会话开头算一次"笔记本有没有内容"，之后整个会话冻结。
+   * 它决定系统提示里那句"已有内容，续做前先读回来"怎么措辞，属于前缀的一部分，
+   * 一轮都不能变；恢复旧会话时算出来的才是对的值。
+   */
+  async freezeNotebookState() {
+    this.notebookExists = await exists(this.notebookFile);
+    return this.notebookExists;
   }
 
   /** 建好三个目录：每个 Agent 独占一个会话，但目录是所有会话共用的。 */
@@ -213,6 +225,7 @@ export class Agent extends EventEmitter {
     await this.ensureDirs();
     const info = await this.session.init();
     await this.prepare();
+    await this.freezeNotebookState();
     return info;
   }
 
@@ -225,6 +238,7 @@ export class Agent extends EventEmitter {
     await this.ensureDirs();
     await this.session.open(id, { touchCurrent: false });
     await this.prepare();
+    await this.freezeNotebookState();
     return { id: this.session.id, title: this.session.title(), count: this.session.events.length, dir: this.workDir };
   }
 
@@ -233,6 +247,7 @@ export class Agent extends EventEmitter {
     await this.ensureDirs();
     await this.session.create({ model: this.config.model, cwd: this.cwd });
     await this.prepare();
+    this.notebookExists = false; // 新会话的笔记本名不可能已经存在
     return this.session.id;
   }
 

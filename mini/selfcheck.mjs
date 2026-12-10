@@ -35,15 +35,20 @@ const nb0 = await fs.readFile(a.notebookFile, 'utf8');
 assert.ok(nb0.startsWith('# 会话笔记本 '), '首次创建应带会话标题，实际：' + nb0.slice(0, 40));
 ok('notebook_append 默认落到本会话这本，并自动加标题');
 
-// ── 3. 指针只变一次：写完再 prepare，prompt 回到恒定 ───────────
+// ── 3. 指针整个会话恒定：写多少条笔记，prompt 都逐字节不变 ─────
 await a.prepare();
 const p1 = a.systemPrompt('');
-assert.ok(p1.includes('（已有内容'), '写过之后应提示已有内容');
+assert.strictEqual(p1, p0, '写过笔记再 prepare，system prompt 必须逐字节不变（否则前缀缓存整段失效）');
 await a.execute('notebook_append', { content: '- 下一步：把 9 张图落盘' });
 await a.prepare();
-const p2 = a.systemPrompt('');
-assert.strictEqual(p2, p1, '笔记本内容变化不应改动 system prompt（否则前缀缓存整段失效）');
-ok('指针不随内容变化 → 每条会话最多一次前缀失效');
+assert.strictEqual(a.systemPrompt(''), p0, '笔记写到第几条都不动 system prompt');
+ok('笔记本存在性会话开头冻结 → 写笔记不让前缀失效');
+
+// 恢复旧会话：会话开头算一次，那句「已有内容」才对得上
+const resumed = mk();
+await resumed.openSession(a.session.id);
+assert.ok(resumed.systemPrompt('').includes('（已有内容'), '重新打开有笔记的会话应提示已有内容');
+ok('恢复旧会话时认得出「已有内容」');
 
 // ── 4. 读回、越界拒绝、项目级笔记 ──────────────────────────────
 const r1 = await a.execute('notebook_read', {});

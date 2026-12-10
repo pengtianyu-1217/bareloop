@@ -962,7 +962,8 @@
         setStatus('就绪', false);
         if (m.done && m.summary) addDone(m.summary);
         if (m.limited) addNotice('已到步数上限，需要的话让它继续');
-        if (m.memory) addNotice('记忆 +' + m.memory + ' 条');
+        if (m.memory) addNotice('记忆 +' + m.memory + ' 条' + (m.memorySkipped ? '（跳过重复 ' + m.memorySkipped + ' 条）' : ''));
+        else if (m.memorySkipped) addNotice('记忆已记过这 ' + m.memorySkipped + ' 条，没重复写');
         break;
       case 'aborted':
         closeThink();

@@ -85,7 +85,8 @@ mini/
   web.js        搜索与抓页
   docs.js       Word/Excel/PPT/PDF/zip 转文本
   vision.js     看图
-  memory.js     长期记忆
+  memory.js     长期记忆（索引 + 去重 + 上限）
+  selfcheck.mjs 记忆与笔记本的自检，npm run selfcheck
   repl.js       终端交互
   render.js     终端 Markdown 渲染
   util.js       杂项
@@ -99,8 +100,19 @@ docs/           架构说明与性能实测
 | --- | --- |
 | `.mini/` | 会话 JSONL、当前会话指针、模型选择、审批档位、网页里填的密钥、后台任务登记（`jobs/`） |
 | `workspace/YYYY-MM-DD/<会话>/` | 按天按会话分目录的产物，也是 shell 的工作目录 |
-| `notebook/` | 跨多轮目标的 plan.md 和 log.md |
-| `memory/` | 长期记忆（`MEMORY.md` 索引加 `topics/`） |
+| `notebook/` | 会话笔记本：一会话一本，文件名是会话开始时间，模型自己决定记不记 |
+| `memory/` | 长期记忆：`MEMORY.md` 索引每次注入（硬上限 40 条 / 2 KB），细节在 `topics/` |
+
+三层存储区别只在三件事上——谁写、什么时候进上下文、什么时候丢：
+
+| | 会话历史 | 笔记本 | 长期记忆 |
+| --- | --- | --- | --- |
+| 谁写 | 程序每步自动追加 | 模型自己决定，可写可不写 | `finish` 的 `memory` 参数，或用户明确说「记住」 |
+| 进上下文 | 最近 8 轮原文 + 压缩摘要 | 不自动进内容；提示词里只给路径和有没有内容 | `MEMORY.md` 索引每轮注入 |
+| 什么时候丢 | 超过 40k token 折叠成 400 字摘要 | 不丢，跟着这个会话走 | 不丢，靠上限逼着合并、把细节搬进 `topics/` |
+| 装什么 | 这一轮的言行，包含工具结果 | 压缩后会丢、接着做还要用的：决定和原因、约束、产物路径、下一步 | 跨会话、跨项目都成立的事实：偏好、约定、踩过的坑 |
+
+笔记本是「抗压缩的锚点」：会话历史会被折掉，笔记不会。写不写由模型判断（跨多轮、可能中断、后面要靠这些参数才接得上才写），一次能做完的任务不写。`notebook_read` / `write` / `append` 不传 `name` 就是本会话这本，`name` 只给项目级笔记用。
 
 ## 工具
 
@@ -115,8 +127,8 @@ docs/           架构说明与性能实测
 | `web_search` / `source_read` / `fetch_url` | 搜索返回带 `s1`、`s2` 编号的索引卡；`source_read` 按编号取全文；`fetch_url` 直接抓已知网址 |
 
 来源编号的水位单独存在 `sources/.next`，写库和写水位都是同盘原子写（临时文件 + rename），同一目录的「读—改—写」按目录排队——同一步里的工具调用是并发跑的，两个搜索各自读到同一个 `next` 再整文件回写，会让两条来源撞成同一个编号，而引用会静默指向另一个页面。
-| `notebook_list` / `notebook_read` / `notebook_write` / `notebook_append` | 目标笔记 |
-| `memory_read` / `memory_write` | 长期记忆 |
+| `notebook_list` / `notebook_read` / `notebook_write` / `notebook_append` | 会话笔记本。不传 `name` 就是本会话这本；`name` 写项目级笔记 |
+| `memory_read` / `memory_write` | 长期记忆。索引有硬上限，细节写 `topics/`；重复的事实（一模一样或被包含）会被跳过 |
 | `finish` | 声明完成，附结论和值得长期记住的事实 |
 
 工具结果进上下文前经过 `filter.js`：先做确定性压缩（去 ANSI、合并重复行、超长保头保尾），压缩后仍超过 2500 token 的大结果再花一次模型调用抽取关键事实。`read_file` 与 `read_doc` 原样放行，它们本身已按 offset 分段。
@@ -215,4 +227,4 @@ $env:MINI_HOST='0.0.0.0'; $env:MINI_TOKEN='一段足够长的随机串'; npm run
 
 ## 状态
 
-个人在用，接口和文件格式会变。仓库没有测试套件，验证方式是跑真实任务，数据记录在 `docs/`。
+个人在用，接口和文件格式会变。仓库只有一个自检 `npm run selfcheck`，覆盖记忆与笔记本的读写、去重、上限和前缀稳定性；其余验证方式是跑真实任务，数据记录在 `docs/`。

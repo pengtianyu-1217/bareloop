@@ -413,7 +413,7 @@ export const toolDefinitions = [
     type: 'function',
     function: {
       name: 'notebook_list',
-      description: '列出记事本文件夹里的文件和目录（递归）。',
+      description: '列出笔记本文件夹里的文件（递归），本会话那本标 ←。',
       parameters: { type: 'object', properties: {} },
     },
   },
@@ -421,19 +421,22 @@ export const toolDefinitions = [
     type: 'function',
     function: {
       name: 'notebook_read',
-      description: '读取记事本文件夹里的一个文件。',
-      parameters: { type: 'object', properties: { name: str('记事本文件夹里的文件名，例如 memory.md 或 2026-12-09/记录.md') }, required: ['name'] },
+      description: '读笔记本。不传 name 就读本会话这本；要看项目级笔记等别的文件才传 name。',
+      parameters: { type: 'object', properties: { name: str('可选。不传就读本会话笔记本；读别的笔记传文件名，例如 krea2-出图.md') } },
     },
   },
   {
     type: 'function',
     function: {
       name: 'notebook_write',
-      description: '在记事本文件夹里写入一个文件（覆盖已有内容）。',
+      description: '整份重写一本笔记（覆盖已有内容）。不传 name 就是本会话这本。',
       parameters: {
         type: 'object',
-        properties: { name: str('文件名，例如 memory.md 或 2026-12-09/记录.md'), content: str('完整内容') },
-        required: ['name', 'content'],
+        properties: {
+          content: str('完整内容'),
+          name: str('可选。不传就写本会话笔记本；项目级笔记传固定文件名，例如 krea2-出图.md'),
+        },
+        required: ['content'],
       },
     },
   },
@@ -441,14 +444,14 @@ export const toolDefinitions = [
     type: 'function',
     function: {
       name: 'notebook_append',
-      description: '给记事本文件夹里的一个文件追加内容（文件不存在就创建）。记进度、写日志用它，不要整份重写。',
+      description: '往笔记本追加一段内容（文件不存在就新建；本会话这本会自动带上会话时间标题）。记决定、进度、下一步用它，不要整份重写。',
       parameters: {
         type: 'object',
         properties: {
-          name: str('文件名，例如 2026-12-09-donut/log.md'),
           content: str('要追加的内容'),
+          name: str('可选。不传就写本会话笔记本；项目级笔记传固定文件名。'),
         },
-        required: ['name', 'content'],
+        required: ['content'],
       },
     },
   },
@@ -468,7 +471,7 @@ export const toolDefinitions = [
     type: 'function',
     function: {
       name: 'memory_write',
-      description: '写入长期记忆里的一个文件（覆盖已有内容）。写 MEMORY.md 时不能超过 40 条、2 KB，超了要先自己合并。',
+      description: '写入长期记忆里的一个文件（覆盖已有内容）。细节写 topics/ 下的主题文件，索引 MEMORY.md 只留一行指针；索引有硬上限 40 条 / 2 KB，超了会被拒绝。',
       parameters: {
         type: 'object',
         properties: {
@@ -873,7 +876,20 @@ function inside(dir, name) {
   return target.startsWith(base + path.sep) ? target : null;
 }
 
-export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir, config }) {
+export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir, config, notebookFile }) {
+  /** 当前会话那本笔记本的文件名；notebook_* 不传 name 时默认就是它。 */
+  const sessionNotebookName = () => {
+    const p = typeof notebookFile === 'function' ? notebookFile() : notebookFile;
+    return p ? path.basename(p) : null;
+  };
+  const notebookTarget = (args) => String(args?.name ?? '').trim() || sessionNotebookName();
+  /** 本会话笔记本第一行给个人看的标题；已经有标题就不重复加。 */
+  const notebookTitle = (name) => '# 会话笔记本 ' + name.replace(/\.md$/, '');
+  const withNotebookTitle = (name, text) => {
+    const body = String(text ?? '');
+    if (/^\s*#\s/.test(body)) return body;
+    return notebookTitle(name) + '\n\n' + body.replace(/^\n+/, '');
+  };
   return async function execute(name, args, { signal, workDir, runId } = {}) {
     const base = workDir || workspaceDir; // 相对路径的基准：工作区里当天的目录
     // 相对路径依次在当天目录、工作区、启动目录里找（read_file 和 read_doc 共用）
@@ -1273,54 +1289,75 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
               continue;
             }
             const st = await fs.stat(full);
-            lines.push(rel + '（' + st.size + ' 字节，' + st.mtime.toLocaleString('zh-CN') + '）');
+            lines.push(
+              rel +
+                '（' + st.size + ' 字节，' + st.mtime.toLocaleString('zh-CN') + '）' +
+                (rel === sessionNotebookName() ? ' ← 本会话' : '')
+            );
           }
         };
         await walk(notebookDir, 0);
         return {
           ok: true,
-          text: lines.length ? lines.join('\n') : '（记事本文件夹是空的）',
+          text: lines.length ? lines.join('\n') : '（笔记本文件夹是空的）',
           meta: lines.length + ' 项',
         };
       }
 
       case 'notebook_read': {
-        const name = String(args.name ?? '');
+        const name = notebookTarget(args);
+        if (!name) return { ok: false, text: '没有本会话笔记本，也没有传 name。', meta: '未执行' };
         const file = inside(notebookDir, name);
-        if (!file) return { ok: false, text: '名字无效：只能读记事本文件夹里的文件。', meta: '拒绝' };
+        if (!file) return { ok: false, text: '名字无效：只能读笔记本文件夹里的文件。', meta: '拒绝' };
         try {
           const text = await fs.readFile(file, 'utf8');
           return { ok: true, text: text ? clip(text) : '（文件为空）', meta: text.length + ' 字符' };
         } catch {
-          return { ok: false, text: '记事本里没有这个文件：' + name, meta: '不存在' };
+          return {
+            ok: false,
+            text:
+              '笔记本里没有这个文件：' + name +
+              (name === sessionNotebookName() ? '（本会话还没记过笔记，要用 notebook_write 或 notebook_append 写）' : ''),
+            meta: '不存在',
+          };
         }
       }
 
       case 'notebook_write': {
-        const name = String(args.name ?? '');
+        const name = notebookTarget(args);
+        if (!name) return { ok: false, text: '没有本会话笔记本，也没有传 name。', meta: '未执行' };
         const file = inside(notebookDir, name);
-        if (!file) return { ok: false, text: '名字无效：只能写记事本文件夹里的文件。', meta: '拒绝' };
-        const content = String(args.content ?? '');
+        if (!file) return { ok: false, text: '名字无效：只能写笔记本文件夹里的文件。', meta: '拒绝' };
+        const raw = String(args.content ?? '');
+        // 本会话这本第一行留个人能读的标题；项目级笔记按模型自己给的结构写，不擅自加
+        const content = name === sessionNotebookName() ? withNotebookTitle(name, raw) : raw;
         await fs.mkdir(path.dirname(file), { recursive: true });
         await fs.writeFile(file, content, 'utf8');
-        return { ok: true, text: '已写入记事本 ' + name + '（' + content.length + ' 字符）。', meta: content.length + ' 字符' };
+        return { ok: true, text: '已写入笔记本 ' + name + '（' + content.length + ' 字符）。', meta: content.length + ' 字符' };
       }
 
       case 'notebook_append': {
-        const name = String(args.name ?? '');
+        const name = notebookTarget(args);
+        if (!name) return { ok: false, text: '没有本会话笔记本，也没有传 name。', meta: '未执行' };
         const file = inside(notebookDir, name);
-        if (!file) return { ok: false, text: '名字无效：只能写记事本文件夹里的文件。', meta: '拒绝' };
+        if (!file) return { ok: false, text: '名字无效：只能写笔记本文件夹里的文件。', meta: '拒绝' };
         const content = String(args.content ?? '');
         await fs.mkdir(path.dirname(file), { recursive: true });
         let prefix = '';
+        let created = false;
         try {
           const current = await fs.readFile(file, 'utf8');
           if (current && !current.endsWith('\n')) prefix = '\n';
         } catch {
-          /* 文件还不存在 */
+          created = true; // 文件还不存在
         }
+        if (created && name === sessionNotebookName()) prefix = notebookTitle(name) + '\n\n';
         await fs.appendFile(file, prefix + content.replace(/\n+$/, '') + '\n', 'utf8');
-        return { ok: true, text: '已追加到记事本 ' + name + '（' + content.length + ' 字符）。', meta: content.length + ' 字符' };
+        return {
+          ok: true,
+          text: '已追加到笔记本 ' + name + '（' + content.length + ' 字符' + (created ? '，新建' : '') + '）。',
+          meta: content.length + ' 字符',
+        };
       }
 
       case 'memory_read': {
@@ -1345,7 +1382,9 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           if (over) {
             return {
               ok: false,
-              text: '不能写入：' + over + '。先用 memory_read 读一遍，合并同类项、删掉过期条目，再写。',
+              text:
+                '不能写入：' + over +
+                '。先用 memory_read 读一遍：能放进 topics/ 的细节搬过去、索引里只留一行指针，或者合并同类项、删掉过期条目，再写。',
               meta: '超上限',
             };
           }

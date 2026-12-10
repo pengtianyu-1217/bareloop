@@ -184,6 +184,7 @@ function wire(a) {
       limited: Boolean(limited),
       auto: Boolean(auto),
       memory: memory && memory.added ? memory.added : 0,
+      memorySkipped: memory && memory.skipped ? memory.skipped : 0,
     })
   );
   a.on('aborted', () => emit({ type: 'aborted', session: sid, run: rid() }));

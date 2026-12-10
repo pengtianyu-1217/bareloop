@@ -8,7 +8,7 @@ import { SessionStore, buildMessages, repair, estimateTokens, estimateText } fro
 import { trim, extract } from './filter.js';
 import { readIndex, appendEntries } from './memory.js';
 import { saveModel, modelInfo, readPricing, readApproval, saveApproval } from './config.js';
-import { dayString } from './util.js';
+import { dayString, sessionStamp, exists } from './util.js';
 
 const MAX_STEPS = Number(process.env.MINI_MAX_STEPS) || 50;
 export const KEEP_ROUNDS = Number(process.env.MINI_KEEP_ROUNDS) || 8; // 上下文里保留最近几轮原文
@@ -70,14 +70,15 @@ function sessionDirName(id) {
 
 // 这里只放一轮里不会变的内容：system prompt 是前缀的第一条消息，改一个字，
 // 服务端已经算好的 KV 缓存就整段作废（实测每轮首步的缓存命中会因为一行时间从 97% 掉到 0）。
-function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, summary }) {
+function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, notebookName, notebookExists, summary }) {
+  const notebookPath = notebookName ? path.join(notebookDir, notebookName) : notebookDir;
   const lines = [
     '你是 mini agent：一个模型 + 一个循环 + 几个工具，运行在用户的终端里。',
     '',
     '## 环境',
     '- 系统：' + os.type() + ' ' + os.release() + '（' + os.arch() + '）',
     '- Shell：Windows PowerShell 5.1（不是 bash）。用 ; 串联命令，不要用 &&。',
-    '- 启动目录：' + cwd + '（会话文件、记忆和记事本文件夹都在这里）',
+    '- 启动目录：' + cwd + '（会话文件、记忆和笔记本文件夹都在这里）',
     '- 工作区：' + workspaceDir + '，按日期分目录，日期下面再按会话分目录',
     '- 当天目录：' + workDir + '（本会话专用，shell 的当前目录；相对路径的写入都落在这里）',
     '- 会改磁盘或跑命令的工具（shell、write_file、edit_file、notebook_write、notebook_append、memory_write）可能先等你点「允许」才执行，只读工具不用等。没被批准时不要原样重试，换个不需要批准的办法，或者直接说明卡在哪；拒绝不是出错。',
@@ -98,7 +99,7 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '- 用户消息里的 [文件] 名字 / [图片] 名字 是他刚传进来的附件，就在当天目录里：文件（Word / Excel / PPT / PDF / md / txt 都算）用 read_doc，图片用 read_image。看到这类标记先用工具读，不要猜内容，也不要用 shell 的 Get-Content 去读它。',
     '- read_doc / read_file 读长文档会分段：一段结尾会写“接着读用 offset=…”，要看后面的内容就带 offset 再读一次，别换别的办法绕。',
     '- read_file 的每一行都带行号（形如 12│代码），引用位置直接照抄那个行号，不要再为了核对行号去跑 grep。只有「某个名字出现在哪些文件里」才用 grep，它返回 文件:行号: 内容。',
-    '- notebook_list / notebook_read / notebook_write / notebook_append：读写记事本文件夹。',
+    '- notebook_list / notebook_read / notebook_write / notebook_append：笔记本。read / write / append 不传 name 就是本会话这本；name 只给项目级笔记用。',
     '- memory_read / memory_write：读写长期记忆（索引 MEMORY.md 和 topics/ 下的主题文件）。',
     '- finish：宣布目标完成，并带上值得长期记住的事实。',
     '',
@@ -108,18 +109,20 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '- 只有用户明确给出路径或目录名时，才按他给的来。',
     '- 要看工作区或启动目录里的东西，用 read_file（相对路径依次在当天目录、工作区、启动目录里找），或 shell 里用绝对路径。',
     '',
-    '## 笔记本（当前目标的工作笔记）',
-    '- 记事本文件夹：' + notebookDir + '。一个目标一个目录，目录名是"日期-目标短名"，例如 ' + day + '-donut。',
-    '- 目录里两个文件：plan.md（目标、步骤、进度，可以整份重写）和 log.md（只追加，用 notebook_append）。',
-    '- 只有任务要跨多轮、可能中断后再续做、或用户要求留笔记时，才在目标目录里写 plan.md，每完成一步往 log.md 追加一行；一次能做完的任务不写笔记本。',
-    '- 笔记不会自动进上下文，需要时用 notebook_read 读回，不要指望上下文替你记住。',
-    '- 大的中间结果放工作区，不要塞进笔记本。',
+    '## 笔记本（一个会话一本，你自己决定记不记）',
+    '- 本会话笔记本：' + notebookPath + (notebookExists ? '（已有内容，续做前先 notebook_read 读回来）' : '（还没有内容，需要时再写）') + '。',
+    '- 文件名就是会话开始时间，跨天续做还是同一本；想留项目级的长期笔记，用 name 指定一个固定名字，例如 krea2-出图.md。',
+    '- 记不记由你判断：任务要跨多轮、可能中断、或者后面的步骤要靠这些参数、路径和决定才接得上，才记。一次能做完的不记。',
+    '- 记什么：已经定下来的决定和原因、用户给的约束、产物的路径、还不能删的中间结果、下一步要做的事。不要抄工具输出，也不要重复工作区里已经有的内容。',
+    '- 会话历史会被压缩成几百字摘要，笔记不会——所以笔记本只放"压缩后会丢、接着做还要用"的那些。',
+    '- 笔记不会自动进上下文，notebook_read 不传 name 就是读本会话这本。',
     '',
-    '## 长期记忆',
+    '## 长期记忆（跨会话的稀缺资源）',
     '- 记忆文件夹：' + memoryDir + '。索引 MEMORY.md 的内容已经在下面给出；细节在 topics/ 下，用 memory_read 读。',
     '- 只有跨会话、跨项目都成立的事实才值得写进记忆：用户偏好、约定、踩过的坑、稳定的结论。',
+    '- 索引每次调用都会重发，有硬上限（40 条 / 2 KB）：细节放 topics/ 下的主题文件，索引里只留一行指针，形如「- 出图偏好 → topics/出图偏好.md」。',
     '- 一次性的东西留在笔记本里，不要写进记忆。',
-    '- 写记忆的时机只有两个：调用 finish 时填 memory 参数；用户明确说"记住"某件事。',
+    '- 写记忆的时机只有两个：调用 finish 时填 memory 参数；用户明确说"记住"某件事。已经记过的会被跳过并返回 skipped，不要换个说法再写一遍。',
     '',
     '## 怎么做事',
     '- 聊天和讨论：直接回答，不调用工具，不写笔记本。',
@@ -128,7 +131,7 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '- 写入类操作（write_file / edit_file / notebook_write / memory_write）返回成功就是写好了：不要读回来确认，也不要用 shell 去验证文件是否存在。只有用户明确要求核对内容时才读回。',
     '- 一个回合可以并列给多个 tool_call：只读工具真的并行跑；shell、写文件这类即使要按顺序，也在同一步里依次执行完，不算多一步。凡是互不依赖的，一次全给——一步一条纯属浪费。',
     '- finish 的 summary 说清：做了什么、结果在哪里、哪些没做成；里面引用了网络结论就照上面的规矩带 [sN] 和「来源：」行。memory 填值得长期记住的事实，每条一句话；没有就传空数组。',
-    '- 细节不确定时按合理假设继续，并把假设写进 log.md；不要停下来问。',
+    '- 细节不确定时按合理假设继续，并把假设写进本会话笔记本；不要停下来问。',
     '- 回答用中文，简洁，先给结论。',
     '',
     '## 长期记忆索引',
@@ -164,11 +167,23 @@ export class Agent extends EventEmitter {
     this.memoryDir = memoryDir;
     this.maxSteps = MAX_STEPS;
     this.runSeq = 0;
-    this.execute = createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir, config });
+    // 笔记本是「一会话一本」：路径由会话决定，工具层通过这个取值函数拿到当前会话那本
+    this.execute = createTools({
+      cwd,
+      workspaceDir,
+      notebookDir,
+      memoryDir,
+      miniDir,
+      config,
+      notebookFile: () => this.notebookFile,
+    });
     this.session = new SessionStore(miniDir);
     this.day = dayString(new Date());
     this.workDir = path.join(workspaceDir, this.day);
     this.memoryIndex = '';
+    this.notebookName = null;
+    this.notebookFile = null;
+    this.notebookExists = false;
     this.pending = new Map(); // 等用户点允许的工具调用：callId → { id, name, args, resolve }
     this.approvalMode = readApproval(miniDir);
   }
@@ -178,6 +193,10 @@ export class Agent extends EventEmitter {
     this.day = dayString(new Date());
     this.workDir = path.join(this.workspaceDir, this.day, sessionDirName(this.session.id));
     this.memoryIndex = await readIndex(this.memoryDir);
+    // 一会话一本：路径只由会话 id 决定，跨天续做还是同一本，不用模型自己猜目录名。
+    this.notebookName = sessionStamp(this.session.id) + '.md';
+    this.notebookFile = path.join(this.notebookDir, this.notebookName);
+    this.notebookExists = await exists(this.notebookFile);
     await fs.mkdir(this.workDir, { recursive: true }).catch(() => {});
     return { day: this.day, dir: this.workDir };
   }
@@ -226,6 +245,8 @@ export class Agent extends EventEmitter {
       day: this.day,
       workDir: this.workDir,
       memoryIndex: this.memoryIndex,
+      notebookName: this.notebookName,
+      notebookExists: this.notebookExists,
       summary,
     });
   }

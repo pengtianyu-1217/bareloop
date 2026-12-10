@@ -410,30 +410,30 @@
           <td class="lead">是什么</td>
           <td>这次对话说过的话，包括工具结果</td>
           <td>换个会话、换个项目仍然成立的少量事实</td>
-          <td>当前目标的目标、步骤、进度和中间结论</td>
+          <td>这个会话里模型自己挑出来记下的关键信息：决定、约束、路径、下一步</td>
         </tr>
         <tr>
           <td class="lead">生命周期</td>
           <td>一次对话</td>
           <td>长期，但有上限，超了要合并</td>
-          <td>一个目标，结束后只读</td>
+          <td>一个会话一本，文件名是会话开始时间；跨天续做还是同一本</td>
         </tr>
         <tr>
           <td class="lead">谁写</td>
           <td>程序自动追加，模型不写</td>
           <td>只有"晋升"才写：finish 的 memory 参数，或 <code>/remember</code></td>
-          <td>模型写：plan.md 可整份重写，log.md 只追加</td>
+          <td>模型自己决定记不记：<code>notebook_append</code> 追加、<code>notebook_write</code> 整份重写；不传 <code>name</code> 就是本会话这本，<code>name</code> 留给项目级笔记</td>
         </tr>
         <tr>
           <td class="lead">进上下文</td>
           <td>一段摘要 + 最近 K 轮原文</td>
           <td>MEMORY.md 索引每次注入；topics/ 按需读</td>
-          <td>不自动进，模型需要时自己读回</td>
+          <td>内容不自动进；系统提示里只放路径和「有没有内容」，读回用 <code>notebook_read</code></td>
         </tr>
         <tr>
           <td class="lead">上限</td>
-          <td>估算超阈值（默认 24k tokens）先折叠成摘要；折叠不动就把较早的工具输出压成一行</td>
-          <td>索引不超过 40 行 / 2 KB</td>
+          <td>估算超阈值（默认 40k tokens）折叠成摘要；折叠不动只提示一次，不改写历史</td>
+          <td>索引不超过 40 条 / 2 KB，细节搬到 <code>topics/</code></td>
           <td>不设上限，反正只在磁盘上</td>
         </tr>
       </tbody>
@@ -474,10 +474,9 @@
 ├─ memory/                    长期记忆，人可以直接改
 │  ├─ MEMORY.md               索引，每次注入上下文，硬上限 40 行 / 2 KB
 │  └─ topics/&lt;主题&gt;.md         展开的细节，索引里留一行描述，按需读
-├─ notebook/                  目标笔记，一个目标一个目录
-│  └─ 2026-12-09-donut/
-│     ├─ plan.md              目标 + 步骤 + 进度，可整份重写
-│     └─ log.md               只追加
+├─ notebook/                  会话笔记本，一会话一本
+│  ├─ 2026-12-10-21-15-33-633.md  本会话这本，首行是会话时间标题
+│  └─ krea2-出图.md            项目级笔记：写的时候用 name 指定，长期留着
 ├─ workspace/&lt;日期&gt;/          产物和大的中间结果
 │  └─ &lt;会话&gt;/                 shell 的当前目录
 │     └─ tool-output/         超过 12000 字符的工具输出，自动落盘
@@ -568,6 +567,7 @@ tools = 18 个工具的定义                    ← 单独一段，不在 messa
         <ul>
           <li>提示词里不放时间戳，也不放"已运行多久"。</li>
           <li>记忆索引只在每轮开头的 <code>prepare()</code> 重读一次，轮内每步不重读。</li>
+          <li>笔记本在提示词里只有「路径 + 有没有内容」，内容变化不改提示词：一条会话最多失效一次前缀。</li>
           <li>按审批档位二选一的那两句话，合并成一句固定措辞。</li>
         </ul>
       </div>
@@ -660,7 +660,8 @@ tools = 18 个工具的定义                    ← 单独一段，不在 messa
       <div class="card">
         <div class="card-header"><span class="card-dot muted"></span><h3>不做后台整理进程</h3></div>
         <ul>
-          <li>记忆超上限时，在 finish 时让模型合并一次就够了。</li>
+          <li>记忆超上限时让模型把细节搬到 <code>topics/</code>，索引里只留一行指针。</li>
+          <li>写入时只挡确定重复的（归一化后一模一样，或被另一条完整包含）；换说法的不自动合并——实测二元组重合率分不开「同一件事换个说法」（0.556）和「只差一个 IP 的两条不同事实」（0.794），按阈值猜会静默丢事实。</li>
           <li>需要的时候你也可以直接打开文件改。</li>
         </ul>
       </div>
@@ -668,7 +669,7 @@ tools = 18 个工具的定义                    ← 单独一段，不在 messa
         <div class="card-header"><span class="card-dot coral"></span><h3>不让笔记本自动进上下文</h3></div>
         <ul>
           <li>笔记越详细越容易把上下文撑爆，这是现在最大的浪费。</li>
-          <li>模型需要时用 notebook_read 读回，读的是文件而不是记忆。</li>
+          <li>模型需要时用 notebook_read 读回（不传 name 就是本会话这本），读的是文件而不是记忆。</li>
         </ul>
       </div>
     </div>

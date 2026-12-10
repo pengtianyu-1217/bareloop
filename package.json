@@ -4,7 +4,8 @@
   "private": true,
   "scripts": {
     "start": "node mini/index.js",
-    "web": "node mini/server.js"
+    "web": "node mini/server.js",
+    "selfcheck": "node mini/selfcheck.mjs"
   },
   "type": "module",
   "dependencies": {

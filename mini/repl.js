@@ -115,8 +115,9 @@ export async function startRepl({ input = process.stdin, output = process.stdout
     write('\n' + chalk.green(auto ? '  ✔ 完成（没走 finish，最后一段正文当结论）' : '  ✔ 完成') + '\n');
     renderer.reset(); renderer.push(summary + '\n'); renderer.flush();
     if (limited) write(chalk.yellow('    已到步数上限（' + agent.maxSteps + '），这只是它交出的阶段结果\n'));
-    if (memory && memory.added) write(chalk.dim('    记忆 +' + memory.added + ' 条\n'));
-    else if (memory && memory.error) write(chalk.yellow('    记忆没写进去：' + memory.error + '\n'));
+    if (memory && memory.added) write(chalk.dim('    记忆 +' + memory.added + ' 条' + (memory.skipped ? '，跳过重复 ' + memory.skipped + ' 条' : '') + '\n'));
+    else if (memory && memory.error) write(chalk.yellow('    记忆没写进去：' + memory.error + '（细节搬 topics/，索引只留指针再写）\n'));
+    else if (memory && memory.skipped) write(chalk.dim('    记忆已记过这 ' + memory.skipped + ' 条，没重复写\n'));
     write('\n');
   });
   agent.on('aborted', () => { spin.stop(); renderer.reset(); write(chalk.yellow('  已中断\n')); });
@@ -257,7 +258,7 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   // ── 启动 ────────────────────────────────────────────────────
   out.write('\n' + chalk.bold.cyan('  mini agent') + chalk.dim('  ·  ' + config.model) + '\n');
   out.write(chalk.dim('  当天目录  ' + today.dir + '\n'));
-  out.write(chalk.dim('  记事本    ' + path.join(cwd, 'notebook') + '\n'));
+  out.write(chalk.dim('  笔记本    ' + (agent.notebookFile || path.join(cwd, 'notebook')) + '\n'));
   out.write(chalk.dim('  会话      ' + (session.restored ? '已恢复 ' + rounds().length + ' 轮 · ' + session.id + (session.title ? ' · ' + session.title : '') : '新会话') + '\n'));
   if (session.legacy && session.legacy.converted) out.write(chalk.dim('  迁移      已把 ' + session.legacy.converted + ' 个旧格式会话转成追加日志') + '\n');
   out.write(chalk.dim('  命令  ' + COMMANDS.join(' ') + ' · Ctrl+C 中断') + '\n');

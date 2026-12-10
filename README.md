@@ -77,7 +77,7 @@ mini/
   index.js      CLI 入口
   server.js     本地 HTTP + SSE 界面（8787）
   agent.js      主循环、上下文装配、压缩、收口
-  tools.js      工具定义与实现（18 个）
+  tools.js      工具定义与实现（19 个）
   filter.js     工具结果入口过滤（工程层 trim + 模型层抽事实）
   llm.js        OpenAI 兼容流式客户端，usage 归一
   session.js    会话存储、消息拼装、token 估算
@@ -97,7 +97,7 @@ docs/           架构说明与性能实测
 
 | 目录 | 内容 |
 | --- | --- |
-| `.mini/` | 会话 JSONL、当前会话指针、模型选择、审批档位、网页里填的密钥 |
+| `.mini/` | 会话 JSONL、当前会话指针、模型选择、审批档位、网页里填的密钥、后台任务登记（`jobs/`） |
 | `workspace/YYYY-MM-DD/<会话>/` | 按天按会话分目录的产物，也是 shell 的工作目录 |
 | `notebook/` | 跨多轮目标的 plan.md 和 log.md |
 | `memory/` | 长期记忆（`MEMORY.md` 索引加 `topics/`） |
@@ -107,16 +107,21 @@ docs/           架构说明与性能实测
 | 工具 | 说明 |
 | --- | --- |
 | `shell` | 执行 PowerShell，多条命令用 `;` 串联 |
+| `job` | 后台任务：`action=start` 起、`peek` 看尾部输出、`stop` 停、`list` 列 |
 | `read_file` / `write_file` / `edit_file` | 读写文本文件，`read_file` 输出带行号；修改已有文件走 `edit_file`，只给要替换的片段 |
 | `grep` / `glob` | 按内容找、按文件名找；`grep` 的 `path` 指向单个文件时只扫该文件 |
 | `read_doc` | Word、Excel、PowerPoint、PDF、html、zip 转文本 |
 | `read_image` | 看图，可以附带一个问题 |
 | `web_search` / `source_read` / `fetch_url` | 搜索返回带 `s1`、`s2` 编号的索引卡；`source_read` 按编号取全文；`fetch_url` 直接抓已知网址 |
+
+来源编号的水位单独存在 `sources/.next`，写库和写水位都是同盘原子写（临时文件 + rename），同一目录的「读—改—写」按目录排队——同一步里的工具调用是并发跑的，两个搜索各自读到同一个 `next` 再整文件回写，会让两条来源撞成同一个编号，而引用会静默指向另一个页面。
 | `notebook_list` / `notebook_read` / `notebook_write` / `notebook_append` | 目标笔记 |
 | `memory_read` / `memory_write` | 长期记忆 |
 | `finish` | 声明完成，附结论和值得长期记住的事实 |
 
 工具结果进上下文前经过 `filter.js`：先做确定性压缩（去 ANSI、合并重复行、超长保头保尾），压缩后仍超过 2500 token 的大结果再花一次模型调用抽取关键事实。`read_file` 与 `read_doc` 原样放行，它们本身已按 offset 分段。
+
+`job` 是这套工具里唯一带时间维度的一个：`action=start` 起任务时 stdio 直接落到日志文件（不用管道——父进程一走，管道会把子进程卡死），所以这一步结束之后它还在跑。它**没有**用 `detached`：Windows 上 `detached` 会给子进程 `DETACHED_PROCESS`，`powershell.exe` 拿不到控制台就立刻退出（实测 52 ms、退出码 0、两个流都空），经 `cmd /c` 能拿到退出码但 PowerShell 的输出进不了继承的句柄。代价是不加 `detached` 时 Node 把子进程放在 kill-on-close 的 job object 里，壳进程结束任务一起结束——要跨壳存活，得让命令自己再脱离一次（远程主机用 `nohup`）。`peek` 只读日志最后几十行，`stop` 走同一套 `taskkill /T /F`，登记写在 `.mini/jobs/`。退出码只有在本进程活着时才拿得到；壳重启过就只剩 `process.kill(pid, 0)` 判断进程还在不在，拿不到时 `peek` 如实写「未知」，不猜。
 
 ## 环境变量
 

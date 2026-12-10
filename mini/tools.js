@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { openSync, closeSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -49,15 +50,65 @@ function sourceFile(base) {
   return path.join(base, 'sources', 'index.json');
 }
 
-/** 读来源库。第一次搜或者文件坏了都当空的重新开始，不让搜索因为库坏了而失败。 */
+// 编号水位单独存一份。光靠 index.json 里的 next 有两个洞：文件被写坏时按 1 重来，
+// 两条并发的搜索会读到同一个 next。两种都会让两条来源拿到同一个编号——
+// 于是早先写进产物的 s3 静默指向了另一个页面，还不报错。
+// 水位只记「已经发到几号」，坏了最多丢条目，编号继续往下走：最坏是「找不到」，不是「指错」。
+function sourceCounterFile(base) {
+  return path.join(base, 'sources', '.next');
+}
+
+/** 同盘原子写：要么读到旧的，要么读到新的，不会读到半截。 */
+async function writeAtomic(file, text) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const tmp = file + '.' + process.pid + '.tmp';
+  await fs.writeFile(tmp, text, 'utf8');
+  await fs.rename(tmp, file);
+}
+
+/** 读来源库。条目读不出来只丢条目，不影响编号水位。 */
 async function readSources(base) {
+  let items = {};
+  let next = 1;
   try {
     const data = JSON.parse(await fs.readFile(sourceFile(base), 'utf8'));
-    if (data && typeof data === 'object') return { next: Number(data.next) || 1, items: data.items || {} };
+    if (data && typeof data === 'object') {
+      items = data.items && typeof data.items === 'object' ? data.items : {};
+      next = Number(data.next) || 1;
+    }
   } catch {
-    // 没有就是还没有
+    // 没有就是还没有；解析失败也只是没有条目
   }
-  return { next: 1, items: {} };
+  let last = 0;
+  try {
+    const mark = JSON.parse(await fs.readFile(sourceCounterFile(base), 'utf8'));
+    last = Number(mark && mark.last) || 0;
+  } catch {
+    // 水位文件不在，就只信 index 里的 next
+  }
+  // 已经发出去的编号不能再发一次：水位、index 的 next、现存最大编号，取大的那个
+  let maxId = 0;
+  for (const id of Object.keys(items)) maxId = Math.max(maxId, Number(String(id).slice(1)) || 0);
+  return { next: Math.max(next, last + 1, maxId + 1), items };
+}
+
+// 同一步里的工具调用是并发跑的（agent 用 Promise.all），两个 web_search 会各自读到同一个 next、
+// 各自整文件回写，后写的把先写的条目连同编号一起盖掉。同一个目录的「读—改—写」排成一队。
+const sourceQueues = new Map();
+
+function withSources(base, fn) {
+  const key = path.resolve(base);
+  const prev = sourceQueues.get(key) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(
+    () => {},
+    () => {}
+  );
+  sourceQueues.set(key, tail);
+  tail.then(() => {
+    if (sourceQueues.get(key) === tail) sourceQueues.delete(key);
+  });
+  return run;
 }
 
 async function writeSources(base, store) {
@@ -66,9 +117,9 @@ async function writeSources(base, store) {
     entries.sort((a, b) => Number(a[0].slice(1)) - Number(b[0].slice(1)));
     for (const [id] of entries.slice(0, entries.length - SOURCE_KEEP)) delete store.items[id];
   }
-  const file = sourceFile(base);
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  await fs.writeFile(file, JSON.stringify(store, null, 2), 'utf8');
+  await writeAtomic(sourceFile(base), JSON.stringify(store, null, 2));
+  // 水位在 index 之后写：中途断掉时 index 的 next 更大，readSources 取最大值，不会发重号
+  await writeAtomic(sourceCounterFile(base), JSON.stringify({ last: Math.max(0, store.next - 1) }, null, 2));
 }
 
 /** s7 / S7 / 7 / [s7] 都收，统一成 s7。 */
@@ -155,7 +206,7 @@ export const toolDefinitions = [
     function: {
       name: 'shell',
       description:
-        '在本机 PowerShell 5.1 里执行命令，返回退出码和输出。当前目录是工作区里当天的目录。几条互不依赖的命令可以并列成多个 shell 调用一起给，它们会在同一步里依次跑完，不用一步一条。改文件用 edit_file，不要用 Add-Content / Set-Content。抓网页正文用 fetch_url，不要用 Invoke-WebRequest——PowerShell 5.1 会按错编码解码，中文全变乱码。要跑 JS 不要用 node -e：PowerShell 会先吃掉里面的引号，脚本十有八九解析失败，写成 .mjs 文件再 node 跑。',
+        '在本机 PowerShell 5.1 里执行命令，返回退出码和输出。当前目录是工作区里当天的目录。几条互不依赖的命令可以并列成多个 shell 调用一起给，它们会在同一步里依次跑完，不用一步一条。预计超过两分钟的命令不要在这里等：用 job 起一个，过几步 peek 一次——这个工具有超时上限，到点会把命令连同子进程一起杀掉，越长的活儿越只能靠 job。要跑多行脚本、或者要把命令递到另一台机器的 bash 里，先写成文件再执行，别在命令行里拼引号：每穿过一层 shell 就多一层转义，到第二层基本必错。改文件用 edit_file，不要用 Add-Content / Set-Content。抓网页正文用 fetch_url，不要用 Invoke-WebRequest——PowerShell 5.1 会按错编码解码，中文全变乱码。要跑 JS 不要用 node -e：PowerShell 会先吃掉里面的引号，脚本十有八九解析失败，写成 .mjs 文件再 node 跑。',
       parameters: {
         type: 'object',
         properties: {
@@ -249,6 +300,32 @@ export const toolDefinitions = [
           question: str('可选。想知道图里的什么，例如“这个报错是什么原因”“表里第三行数字是多少”；留空就整体描述。'),
         },
         required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'job',
+      description:
+        '把耗时的命令放到后台跑，之后再看、再停，不用在一次调用里干等。action：start 起一个（给 command）、list 列出全部、peek 看某个的尾部输出（给 id）、stop 停掉（给 id）。凡是预计超过两分钟的命令都用它——shell 有超时上限，到点会把命令连同子进程一起杀掉，越长的活儿越只能靠 job。peek 只返回日志末尾，要完整日志用 read_file 读它给的 log 路径。任务活到壳进程结束为止：要跨过壳重启，得让命令自己再脱离一次（远程主机用 nohup）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['start', 'list', 'peek', 'stop'],
+            description: 'start、list、peek、stop 之一。',
+          },
+          command: str('action=start 要跑的命令，PowerShell 语法，工作目录和 shell 工具一致。'),
+          name: str('action=start 可选，给任务起个短名，例如 build、batch，list 和 peek 里好认。'),
+          id: str('action=peek / stop 用哪个任务：id、id 前缀或短名都认。'),
+          lines: {
+            type: 'integer',
+            description: 'action=peek 可选，返回日志最后多少行，默认 60，上限 400。',
+          },
+        },
+        required: ['action'],
       },
     },
   },
@@ -512,6 +589,163 @@ function runProcess(file, args, { cwd, timeoutMs, signal }) {
 // ── 检索：grep / glob ─────────────────────────────────────────
 
 // 这些目录里翻文件没意义，只会拖慢速度并且把上下文塞满
+// ── 后台任务：起一个，过几步再看 ────────────────────────────
+// 为什么要有这一层：shell 调用有超时（上限 15 分钟），到点 killTree 连子进程一起杀。
+// 任务一长，模型只有两种选择——阻塞着等（等不到就被杀），或者 nohup 扔到壳外面
+// （扔出去之后就既看不到进度、也停不掉，状态只存在于模型自己的记忆里）。
+// 这里给壳一张「pid + 日志路径 + 退出码」的登记表，时间维度就算补上了。
+
+const JOB_TAIL_DEFAULT = 60;
+const JOB_TAIL_MAX = 400;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function jobsDir(miniDir) {
+  return path.join(miniDir, 'jobs');
+}
+
+function jobFile(miniDir, id) {
+  return path.join(jobsDir(miniDir), id + '.json');
+}
+
+/** 进程还在不在。EPERM 说明进程存在但没权限，也算在。 */
+function alive(pid) {
+  const n = Number(pid);
+  if (!n) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+async function saveJob(miniDir, rec) {
+  await writeAtomic(jobFile(miniDir, rec.id), JSON.stringify(rec, null, 2));
+}
+
+async function listJobs(miniDir) {
+  const dir = jobsDir(miniDir);
+  let names = [];
+  try {
+    names = await fs.readdir(dir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const n of names) {
+    if (!n.endsWith('.json')) continue;
+    try {
+      const rec = JSON.parse(await fs.readFile(path.join(dir, n), 'utf8'));
+      if (rec && rec.id) out.push(rec);
+    } catch {
+      // 单个登记坏了就当它不存在，不影响别的任务
+    }
+  }
+  out.sort((a, b) => String(a.startedAt).localeCompare(String(b.startedAt)));
+  return out;
+}
+
+/** 按 id、id 前缀或短名找一个任务。 */
+async function findJob(miniDir, ref) {
+  const want = String(ref || '').trim();
+  if (!want) return null;
+  const recs = await listJobs(miniDir);
+  const exact = recs.find((r) => r.id === want || r.name === want);
+  if (exact) return exact;
+  const loose = recs.filter((r) => r.id.startsWith(want) || (r.name && r.name.includes(want)));
+  return loose.length === 1 ? loose[0] : null;
+}
+
+function jobState(rec) {
+  const running = !rec.endedAt && rec.exitCode === null && alive(rec.pid);
+  const from = Date.parse(rec.startedAt) || Date.now();
+  const to = rec.endedAt ? Date.parse(rec.endedAt) || Date.now() : Date.now();
+  const sec = Math.max(0, Math.round((to - from) / 1000));
+  const elapsed = sec < 60 ? sec + ' 秒' : Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒';
+  return { running, elapsed };
+}
+
+/** 日志末尾：只读最后 64KB，按行取尾部，避免一次把几百兆构建日志读进内存。 */
+async function tailOf(file, lines) {
+  try {
+    const st = await fs.stat(file);
+    const size = Number(st.size) || 0;
+    if (!size) return { text: '', total: 0 };
+    const from = Math.max(0, size - 64 * 1024);
+    const fh = await fs.open(file, 'r');
+    let text = '';
+    try {
+      const buf = Buffer.alloc(size - from);
+      await fh.read(buf, 0, buf.length, from);
+      text = buf.toString('utf8');
+    } finally {
+      await fh.close();
+    }
+    let rows = text.split(/\r?\n/);
+    if (from > 0) rows = rows.slice(1); // 从中间切进去的第一行不完整
+    while (rows.length && rows[rows.length - 1] === '') rows.pop();
+    return { text: rows.slice(-Math.max(1, lines)).join('\n'), total: size };
+  } catch {
+    return { text: '', total: 0 };
+  }
+}
+
+/** 起一个后台任务。stdio 直接落到文件描述符：管道会在父进程一走之后把子进程卡死。 */
+async function startJob({ base, miniDir, command, name }) {
+  const id = 'j' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+  await fs.mkdir(jobsDir(miniDir), { recursive: true });
+  const log = path.join(jobsDir(miniDir), id + '.log');
+  const err = path.join(jobsDir(miniDir), id + '.err');
+  const outFd = openSync(log, 'a');
+  const errFd = openSync(err, 'a');
+  let child;
+  try {
+    // 不用 detached。Windows 上 detached 会给子进程 DETACHED_PROCESS（没有 console），
+    // powershell.exe 拿不到控制台就直接退出：实测 52ms、退出码 0、两个流都是空的。
+    // 加 cmd /c 能绕过去拿到退出码，但 PowerShell 的输出进不了继承来的文件句柄。
+    // 不加也有限制：Node 把子进程放在 kill-on-close 的 job object 里，壳进程结束任务一起结束。
+    // 所以这里的边界是「活到壳结束」；要真正跨过壳，得让命令自己去脱离（远程主机用 nohup）。
+    child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_PREFIX + command],
+      {
+        cwd: base,
+        windowsHide: true,
+        stdio: ['ignore', outFd, errFd], // 不用管道：父进程一走，管道会把子进程写日志写死
+      }
+    );
+  } finally {
+    closeSync(outFd);
+    closeSync(errFd);
+  }
+  child.unref();
+  const rec = {
+    id,
+    name: String(name || '').slice(0, 40),
+    command,
+    pid: child.pid,
+    cwd: base,
+    log,
+    err,
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    exitCode: null,
+    stopped: false,
+  };
+  await saveJob(miniDir, rec);
+  // 本进程活着的时候能拿到真实退出码；壳要是重启过，就只剩「进程还在不在」能判断，
+  // 那时候 peek 会如实写「退出码未知」，不猜。
+  const settle = (code, extra) => {
+    rec.exitCode = typeof code === 'number' ? code : null;
+    rec.endedAt = new Date().toISOString();
+    if (extra) rec.error = extra;
+    saveJob(miniDir, rec).catch(() => {});
+  };
+  child.on('close', (code) => settle(code));
+  child.on('error', (e) => settle(null, '无法启动：' + e.message));
+  return rec;
+}
+
 const WALK_SKIP_DIRS = new Set([
   'node_modules', 'bower_components', 'dist', 'build', 'out', 'coverage', '.git', '.svn', '.hg',
   '.next', '.nuxt', '.svelte-kit', '.parcel-cache', '.turbo', '.cache', '__pycache__',
@@ -737,6 +971,85 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         }
       }
 
+      case 'job': {
+        const action = String(args.action ?? '').trim().toLowerCase();
+        if (action === 'list') {
+          const recs = await listJobs(miniDir);
+          if (!recs.length) return { ok: true, text: '还没有后台任务。要起一个用 action=start。', meta: '0 个' };
+          const rows = recs.map((rec) => {
+            const st = jobState(rec);
+            const label = st.running ? '运行中' : '已结束' + (rec.exitCode === null ? '' : ' ' + rec.exitCode);
+            return rec.id + ' │ ' + label + ' │ ' + (rec.name ? rec.name + ' │ ' : '') + oneLine(rec.command, 50);
+          });
+          return {
+            ok: true,
+            text: '后台任务 ' + recs.length + ' 个（id │ 状态 │ 命令）：\n' + rows.join('\n') + '\n看输出用 action=peek，停用 action=stop。',
+            meta: recs.length + ' 个',
+          };
+        }
+        if (action === 'start') {
+          const command = String(args.command ?? '').trim();
+          if (!command) return { ok: false, text: '没说跑什么：action=start 要同时给 command。', meta: '未执行' };
+          if (signal?.aborted) return { ok: false, text: '已中断，没有起。', meta: '中断' };
+          let rec;
+          try {
+            rec = await startJob({ base, miniDir, command, name: args.name });
+          } catch (err) {
+            return { ok: false, text: '起不来：' + err.message, meta: '失败' };
+          }
+          return {
+            ok: true,
+            text: [
+              '已起：' + rec.id + (rec.name ? '（' + rec.name + '）' : '') + ' pid=' + rec.pid,
+              '日志：' + rec.log,
+              '下一步：action=peek id=' + rec.id + ' 看输出（完整日志用 read_file 读上面这个路径），要停用 action=stop。',
+              '它不占这一步：先去干别的，过几步再 peek。',
+            ].join('\n'),
+            meta: '已起 ' + rec.id,
+          };
+        }
+        if (action === 'peek' || action === 'stop') {
+          const ref = String(args.id ?? args.name ?? '').trim();
+          if (!ref) return { ok: false, text: '要 ' + action + ' 哪个任务？给 id 或短名，先用 action=list 看有哪些。', meta: '未执行' };
+          const rec = await findJob(miniDir, ref);
+          if (!rec) return { ok: false, text: '没有这个任务：' + ref + '。用 action=list 看现有的。', meta: '没找到' };
+          if (action === 'stop') {
+            const before = jobState(rec);
+            if (before.running) {
+              killTree(rec.pid);
+              await sleep(600);
+            }
+            const after = jobState(rec);
+            if (before.running && !after.running) {
+              rec.stopped = true;
+              rec.endedAt = rec.endedAt || new Date().toISOString();
+              await saveJob(miniDir, rec);
+            }
+            return {
+              ok: !after.running,
+              text: before.running
+                ? after.running
+                  ? '发了 taskkill，进程还在：' + rec.id + ' pid=' + rec.pid + '。可能没响应，再 peek 确认一次。'
+                  : '已停止：' + rec.id + '（日志留在 ' + rec.log + '）'
+                : '它已经结束了，不用停：' + rec.id,
+              meta: after.running ? '仍在运行' : '已停止',
+            };
+          }
+          const lines = Math.min(Math.max(Math.trunc(Number(args.lines)) || JOB_TAIL_DEFAULT, 10), JOB_TAIL_MAX);
+          const st = jobState(rec);
+          const out = await tailOf(rec.log, lines);
+          const err = await tailOf(rec.err, 10);
+          const head = st.running
+            ? '运行中：' + rec.id + (rec.name ? '（' + rec.name + '）' : '') + ' 已跑 ' + st.elapsed + '，pid=' + rec.pid
+            : '已结束：' + rec.id + (rec.name ? '（' + rec.name + '）' : '') + ' 退出码 ' + (rec.exitCode === null ? '未知（进程被外部结束，或壳重启过）' : rec.exitCode) + '，耗时 ' + st.elapsed;
+          const parts = [head, '日志：' + rec.log + '（' + out.total + ' 字节，这里给最后 ' + lines + ' 行，要全部用 read_file）'];
+          parts.push(out.text ? '标准输出末尾：\n' + out.text : '标准输出：还没有内容');
+          if (err.text) parts.push('标准错误末尾：\n' + err.text);
+          return { ok: true, text: parts.join('\n'), meta: st.running ? '运行中' : '已结束 ' + (rec.exitCode ?? '?') };
+        }
+        return { ok: false, text: 'action 只认 start、list、peek、stop，收到的是：' + (action || '（空）'), meta: '未执行' };
+      }
+
       case 'web_search': {
         const q = String(args.query ?? '').trim();
         if (!q) return { ok: false, text: '搜索词是空的，未搜索。', meta: '未执行' };
@@ -766,12 +1079,15 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         try {
           const { items, host, cached } = await search(q, { count: args.count, signal });
           gate.misses = 0;
-          const store = await readSources(base);
-          const rows = items.map((item) => {
-            const { id } = addSource(store, item, q);
-            return { id, title: item.title, url: item.url, snippet: item.snippet, date: item.date };
+          const rows = await withSources(base, async () => {
+            const store = await readSources(base);
+            const rows = items.map((item) => {
+              const { id } = addSource(store, item, q);
+              return { id, title: item.title, url: item.url, snippet: item.snippet, date: item.date };
+            });
+            await writeSources(base, store);
+            return rows;
           });
-          await writeSources(base, store);
           return {
             ok: true,
             text: buildCard({ query: q, rows, host }),
@@ -795,18 +1111,21 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           const body = String(page.text || '').trim();
           if (!body) return { ok: true, text: '（这个页面没有可读的正文，可能是脚本渲染的）', meta: '空页面' };
           // 直取的页面也进来源库，引用时和搜索结果一样用 sN
-          const store = await readSources(base);
-          const { id } = addSource(
-            store,
-            {
-              title: page.title || raw.replace(/^https?:\/\//, '').slice(0, 80),
-              url: page.url || raw,
-              snippet: body.slice(0, 400),
-              date: '',
-            },
-            raw
-          );
-          await writeSources(base, store);
+          const { id } = await withSources(base, async () => {
+            const store = await readSources(base);
+            const added = addSource(
+              store,
+              {
+                title: page.title || raw.replace(/^https?:\/\//, '').slice(0, 80),
+                url: page.url || raw,
+                snippet: body.slice(0, 400),
+                date: '',
+              },
+              raw
+            );
+            await writeSources(base, store);
+            return added;
+          });
           return {
             ok: true,
             text: id + ' │ ' + raw + '\n' + body,

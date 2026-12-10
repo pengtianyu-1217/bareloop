@@ -19,7 +19,7 @@ const TOOL_OUTPUT_LIMIT = 12000; // 工具输出超过这么多字符就落盘�
 // 只读工具之间没有依赖，同一个回合里可以并行执行
 const READONLY_TOOLS = new Set(['read_file', 'read_doc', 'read_image', 'grep', 'glob', 'web_search', 'source_read', 'fetch_url', 'notebook_list', 'notebook_read', 'memory_read']);
 // 每个工具进上下文的字数硬顶。搜索结果天生就该短，不能指望 12000 的总阈值兜底
-const TOOL_BUDGET = { web_search: 1200, source_read: 5000, fetch_url: 6500, grep: 9000, glob: 4000 };
+const TOOL_BUDGET = { web_search: 1200, source_read: 5000, fetch_url: 6500, grep: 9000, glob: 4000, job: 4000 };
 // 这两个工具的结果本身就是模型要的东西，入口层不再削：削了它就读不到，只能再读一遍，
 // 多出来的那一步会把后面所有上下文重新租一遍，比省下的 token 贵。
 const PASSTHROUGH_TOOLS = new Set(['read_file', 'read_doc']);
@@ -33,6 +33,14 @@ const FILTER_MAX_CALLS = Number(process.env.MINI_FILTER_MAX_CALLS) || 2;
 const FILTER_OFF = String(process.env.MINI_FILTER || '').toLowerCase() === 'off';
 // 「需要确认」档位下要停下来问的工具：会改磁盘或者跑命令的，读的一律不问
 const RISKY_TOOLS = new Set(['shell', 'write_file', 'edit_file', 'notebook_write', 'notebook_append', 'memory_write']);
+// job 只有 start / stop 算动手：peek 和 list 是读的，不该每次都弹一次确认，
+// 否则后台任务在这个档位下就没法看了。
+const RISKY_JOB_ACTIONS = new Set(['start', 'stop']);
+
+function isRisky(name, args) {
+  if (name === 'job') return RISKY_JOB_ACTIONS.has(String(args?.action || '').trim().toLowerCase());
+  return RISKY_TOOLS.has(name);
+}
 const APPROVAL_TIMEOUT = Number(process.env.MINI_APPROVAL_TIMEOUT) || 10 * 60 * 1000; // 等这么久没人点就当拒绝
 // 到步数上限的收尾那一轮只留 finish：工具定义还在，模型不会把调用当正文吐出来，
 // 又只够得着收尾这一个动作。给 tool_choice:'none' 不行——网关会把 tools 整段剥掉（实测 prompt 少 2500 token）。
@@ -633,7 +641,7 @@ export class Agent extends EventEmitter {
             result = { ok: false, text: '（用户已中断，未执行）', meta: '未执行' };
           } else {
             // 「需要确认」档位：会改磁盘或者跑命令的调用先等用户点允许，只读工具直接放行
-            const needs = this.approvalMode === 'confirm' && RISKY_TOOLS.has(name);
+            const needs = this.approvalMode === 'confirm' && isRisky(name, args);
             const allowed = needs ? await this.askApproval({ id: call.id, name, args }, signal) : true;
             if (!allowed) {
               result = {

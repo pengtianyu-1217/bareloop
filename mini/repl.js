@@ -7,7 +7,7 @@ import { createLineRenderer } from './render.js';
 import { oneLine, briefOf } from './util.js';
 
 const FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-const ICON = { shell: '⚡', read_file: '▸', grep: '⌕', glob: '⌗', write_file: '✎', notebook_list: '▤', notebook_read: '▤', notebook_write: '▤', notebook_append: '▤', memory_read: '◈', memory_write: '◈', finish: '✔' };
+const ICON = { shell: '⚡', job: '⏱', read_file: '▸', grep: '⌕', glob: '⌗', write_file: '✎', notebook_list: '▤', notebook_read: '▤', notebook_write: '▤', notebook_append: '▤', memory_read: '◈', memory_write: '◈', finish: '✔' };
 const COMMANDS = ['/new', '/sessions', '/resume', '/history', '/exit'];
 
 const timeOf = (ts) => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); };

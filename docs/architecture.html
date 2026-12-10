@@ -454,7 +454,7 @@
         <ol>
           <li>模型回复、每个工具结果，各自追加一行到 jsonl，不整份重写文件。</li>
           <li>工具输出超过 12000 字符的，落盘到当天目录的 <code>tool-output/</code>，上下文里只留路径和开头；<code>web_search</code> 1200、<code>glob</code> 4000、<code>source_read</code> 5000、<code>fetch_url</code> 6500、<code>grep</code> 9000 另有更小的硬顶。</li>
-          <li>会改磁盘或跑命令的六个工具（<code>shell</code>、<code>write_file</code>、<code>edit_file</code>、<code>notebook_write</code>、<code>notebook_append</code>、<code>memory_write</code>）在 confirm 档下先停下来问一句；10 分钟没人点当拒绝，拒绝不是出错。</li>
+          <li>会改磁盘或跑命令的六个工具（<code>shell</code>、<code>write_file</code>、<code>edit_file</code>、<code>notebook_write</code>、<code>notebook_append</code>、<code>memory_write</code>）在 confirm 档下先停下来问一句；10 分钟没人点当拒绝，应答里缺 <code>ok</code> 字段也按拒绝处理（缺省值必须是「不批准」），拒绝不是出错。</li>
         </ol>
       </div>
       <div class="card">

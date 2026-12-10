@@ -465,7 +465,8 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       const a = await takeAgent(res, askedSession(url, body));
       if (!a) return;
-      const r = a.answerApproval(String(body.id || ''), body.ok !== false);
+      // 缺省必须是否决：告警路径上「请求体缺字段」曾经等于默认批准高风险工具调用
+      const r = a.answerApproval(String(body.id || ''), body.ok === true);
       if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
       return json(res, { ok: true, pending: a.pendingApprovals() });
     }

@@ -7,25 +7,26 @@ import { extractDocument } from './docs.js';
 import { describeImage } from './vision.js';
 import { fetchPage, search } from './web.js';
 import { INDEX_NAME, overLimit } from './memory.js';
-import { exists, oneLine } from './util.js';
+import { exists, oneLine, decodeBuffer, readTextFile, writeTextFile, eolOf, withEol } from './util.js';
+import { IS_WIN, CASE_INSENSITIVE_FS, SHELL_LABEL, shellSpawn, killTree, DETACH_JOB, spawnEnv } from './platform.js';
+import { compress } from './filter.js';
 
 const MAX_TEXT = 12_000; // 交给模型的最大字符数
 const DOC_PAGE = 12_000; // read_file / read_doc 一段的默认长度，与工具说明里的 12000 对齐
 const MAX_CAPTURE = 200_000; // 单次命令最多保留的字符数
 const DEFAULT_TIMEOUT = 180_000;
 const MAX_TIMEOUT = 900_000;
-// PowerShell 5.1 的 Get-Content/Set-Content/Out-File 默认按 ANSI（GBK）读写文件，
-// 中文经它们中转一次就变成乱码并不可逆。这里把默认编码钉死成 UTF-8。
-const PS_PREFIX =
-  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
-  "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; " +
-  "$OutputEncoding = [System.Text.Encoding]::UTF8; " +
-  "$PSDefaultParameterValues['Get-Content:Encoding'] = 'utf8'; " +
-  "$PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'; " +
-  "$PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'; " +
-  "$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; " +
-  "$PSDefaultParameterValues['Export-Csv:Encoding'] = 'utf8'; " +
-  "$ErrorActionPreference = 'Continue'; ";
+// 起 shell、杀进程、编码前缀都在 platform.js。这里只剩平台相关的说明文案：
+// 说明写 PowerShell 而 shell 是 bash，模型就会照 PowerShell 拼命令，接连几步都在和引号打架。
+const SHELL_DESC = IS_WIN
+  ? '在本机 Windows PowerShell 5.1 里执行命令，返回退出码和输出。当前目录是工作区里当天的目录。几条互不依赖的命令可以并列成多个 shell 调用一起给，它们会在同一步里依次跑完，不用一步一条。预计超过两分钟的命令不要在这里等：用 job 起一个，过几步 peek 一次——这个工具有超时上限，到点会把命令连同子进程一起杀掉，越长的活儿越只能靠 job。要跑多行脚本、或者要把命令递到另一台机器的 bash 里，先写成文件再执行，别在命令行里拼引号：每穿过一层 shell 就多一层转义，到第二层基本必错。改文件用 edit_file，不要用 Add-Content / Set-Content。抓网页正文用 fetch_url，不要用 Invoke-WebRequest——PowerShell 5.1 会按错编码解码，中文全变乱码。要跑 JS 不要用 node -e：PowerShell 会先吃掉里面的引号，脚本十有八九解析失败，写成 .mjs 文件再 node 跑。'
+  : '在本机 ' + SHELL_LABEL + ' 里执行命令，返回退出码和输出。当前目录是工作区里当天的目录。互不依赖的几条可以并列成多个 shell 调用一起给，它们会在同一步里依次跑完，不用一步一条；串起来用 ; 或 &&。预计超过两分钟的命令不要在这里等：用 job 起一个，过几步 peek 一次——这个工具有超时上限，到点会把命令连同子进程一起杀掉，越长的活儿越只能靠 job。要跑多行脚本先写成文件再执行，别在命令行里拼引号。改文件用 edit_file，不要用 sed -i / perl -pi 就地改。抓网页正文用 fetch_url，别拿 curl 抓了再自己转码。要跑 JS 不要用 node -e 拼长脚本，写成 .mjs 文件再 node 跑。';
+const SHELL_CMD_DESC = IS_WIN
+  ? '要执行的 PowerShell 命令；几条不相关的命令用 ; 串起来。多行脚本写成文件再执行。'
+  : '要执行的 shell 命令（' + SHELL_LABEL + ' 语义，&& 和 | 都能用）；多行脚本写成文件再执行。';
+const JOB_CMD_DESC = IS_WIN
+  ? 'action=start 要跑的命令，PowerShell 语法，工作目录和 shell 工具一致。'
+  : 'action=start 要跑的命令，shell 语法，工作目录和 shell 工具一致。';
 
 const str = (description) => ({ type: 'string', description });
 
@@ -206,11 +207,11 @@ export const toolDefinitions = [
     function: {
       name: 'shell',
       description:
-        '在本机 PowerShell 5.1 里执行命令，返回退出码和输出。当前目录是工作区里当天的目录。几条互不依赖的命令可以并列成多个 shell 调用一起给，它们会在同一步里依次跑完，不用一步一条。预计超过两分钟的命令不要在这里等：用 job 起一个，过几步 peek 一次——这个工具有超时上限，到点会把命令连同子进程一起杀掉，越长的活儿越只能靠 job。要跑多行脚本、或者要把命令递到另一台机器的 bash 里，先写成文件再执行，别在命令行里拼引号：每穿过一层 shell 就多一层转义，到第二层基本必错。改文件用 edit_file，不要用 Add-Content / Set-Content。抓网页正文用 fetch_url，不要用 Invoke-WebRequest——PowerShell 5.1 会按错编码解码，中文全变乱码。要跑 JS 不要用 node -e：PowerShell 会先吃掉里面的引号，脚本十有八九解析失败，写成 .mjs 文件再 node 跑。',
+        SHELL_DESC,
       parameters: {
         type: 'object',
         properties: {
-          command: str('要执行的 PowerShell 命令；几条不相关的命令用 ; 串起来。多行脚本写成文件再执行。'),
+          command: str(SHELL_CMD_DESC),
           timeout_ms: { type: 'integer', description: '可选，超时毫秒数，默认 180000，上限 900000。' },
         },
         required: ['command'],
@@ -238,7 +239,7 @@ export const toolDefinitions = [
     function: {
       name: 'grep',
       description:
-        '在目录（也可以直接给一个文件）里按正则找文本，返回 文件:行号: 内容。默认跳过隐藏文件、node_modules/.git/dist 这类目录和二进制文件。找代码、找配置、找报错原文用它——比 shell 里 Select-String 稳（没有编码问题），也比把整个文件读进来省上下文。',
+        '在目录（也可以直接给一个文件）里按正则找文本，返回 文件:行号: 内容。默认跳过隐藏文件、node_modules/.git/dist 这类目录和二进制文件。找代码、找配置、找报错原文用它——比 shell 里 grep / Select-String 稳（没有编码问题），也比把整个文件读进来省上下文。',
       parameters: {
         type: 'object',
         properties: {
@@ -308,22 +309,27 @@ export const toolDefinitions = [
     function: {
       name: 'job',
       description:
-        '把耗时的命令放到后台跑，之后再看、再停，不用在一次调用里干等。action：start 起一个（给 command）、list 列出全部、peek 看某个的尾部输出（给 id）、stop 停掉（给 id）。凡是预计超过两分钟的命令都用它——shell 有超时上限，到点会把命令连同子进程一起杀掉，越长的活儿越只能靠 job。peek 只返回日志末尾，要完整日志用 read_file 读它给的 log 路径。任务活到壳进程结束为止：要跨过壳重启，得让命令自己再脱离一次（远程主机用 nohup）。',
+        '把耗时的命令放到后台跑，之后再看、再停，不用在一次调用里干等。action：start 起一个（给 command）、wait 等它（给 id，可带 timeout 秒和 until 关键字）、list 列出全部、peek 看某个的尾部输出（给 id）、stop 停掉（给 id）。凡是预计超过两分钟的命令都用它——shell 有超时上限，到点会把命令连同子进程一起杀掉，越长的活儿越只能靠 job。卡在某一跳的连接（ssh 握手、等锁、等端口）用 wait：它到点会连尾巴一起返回，并说清日志多少秒没增长，据此判断是卡住还是只是慢。peek 只返回日志末尾，要完整日志用 read_file 读它给的 log 路径。任务活到壳进程结束为止：要跨过壳重启，得让命令自己再脱离一次（远程主机用 nohup）。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['start', 'list', 'peek', 'stop'],
-            description: 'start、list、peek、stop 之一。',
+            enum: ['start', 'list', 'peek', 'wait', 'stop'],
+            description: 'start、list、peek、wait、stop 之一。',
           },
-          command: str('action=start 要跑的命令，PowerShell 语法，工作目录和 shell 工具一致。'),
+          command: str(JOB_CMD_DESC),
           name: str('action=start 可选，给任务起个短名，例如 build、batch，list 和 peek 里好认。'),
           id: str('action=peek / stop 用哪个任务：id、id 前缀或短名都认。'),
           lines: {
             type: 'integer',
-            description: 'action=peek 可选，返回日志最后多少行，默认 60，上限 400。',
+            description: 'action=peek / wait 可选，返回日志最后多少行，默认 60，上限 400。',
           },
+          timeout: {
+            type: 'integer',
+            description: 'action=wait 可选，最多等多少秒，默认 120，上限 600。到点会带着已有尾巴返回，不会无限等。',
+          },
+          until: str('action=wait 可选，日志里出现这串字就提前返回，例如 "Listening on"、"ready"、报错关键字。'),
         },
         required: ['action'],
       },
@@ -499,9 +505,11 @@ export const toolDefinitions = [
   },
 ];
 
+// 出口这一道只做确定性压缩：保留首段、命中报错/超时/端口的关键行、末段，
+// 并写明省略了多少行。以前按字符砍中间，netstat 查 UDP 443 那次被压成空，
+// 模型据此误判「参数没生效」，多绕两轮——判断依据那行既不在头也不在尾。
 function clip(text) {
-  if (text.length <= MAX_TEXT) return text;
-  return text.slice(0, 7000) + '\n…（中间省略 ' + (text.length - 11000) + ' 个字符）…\n' + text.slice(-4000);
+  return compress(text, MAX_TEXT).text;
 }
 
 function clampTimeout(value) {
@@ -510,21 +518,15 @@ function clampTimeout(value) {
   return Math.min(n, MAX_TIMEOUT);
 }
 
+/**
+ * 子进程输出 → 文本。整段合起来一次判编码：按块流式解会在 GBK 上把汉字切碎，
+ * 而且已经解出来的部分没法回退重解。总量有 MAX_CAPTURE 卡着，整段留着不费内存。
+ */
 function decode(chunks) {
-  const decoder = new TextDecoder('utf-8');
-  let out = '';
-  for (const c of chunks) out += decoder.decode(c, { stream: true });
-  return out + decoder.decode();
+  return decodeBuffer(Buffer.concat(chunks), { trimTail: true }).text;
 }
 
-function killTree(pid) {
-  if (!pid) return;
-  try {
-    spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-  } catch {
-    /* 进程可能已退出 */
-  }
-}
+// killTree 在 platform.js：Windows 走 taskkill /T，POSIX 杀整个进程组。
 
 /** 运行子进程，收集输出，支持超时和中断。 */
 function runProcess(file, args, { cwd, timeoutMs, signal }) {
@@ -541,7 +543,7 @@ function runProcess(file, args, { cwd, timeoutMs, signal }) {
     const child = spawn(file, args, {
       cwd,
       windowsHide: true,
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+      env: spawnEnv(), // 编码钉死 UTF-8：不钉的话 POSIX 上 locale 是 C 时中文会输出成 ?
     });
 
     const onAbort = () => {
@@ -595,6 +597,9 @@ function runProcess(file, args, { cwd, timeoutMs, signal }) {
 
 const JOB_TAIL_DEFAULT = 60;
 const JOB_TAIL_MAX = 400;
+const JOB_WAIT_DEFAULT = 120; // 一次 wait 最多干等多久
+const JOB_WAIT_MAX = 600;
+const JOB_STALL_SEC = 20; // 日志这么久没长，就不该再说「它在忙」了
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function jobsDir(miniDir) {
@@ -675,7 +680,7 @@ async function tailOf(file, lines) {
     try {
       const buf = Buffer.alloc(size - from);
       await fh.read(buf, 0, buf.length, from);
-      text = buf.toString('utf8');
+      text = decodeBuffer(buf, { trimTail: true }).text; // 日志可能是 GBK：直接按 utf8 解整段会变成替换符
     } finally {
       await fh.close();
     }
@@ -723,26 +728,27 @@ async function startJob({ base, miniDir, command, name }) {
   const err = path.join(jobsDir(miniDir), id + '.err');
   const outFd = openSync(log, 'a');
   const errFd = openSync(err, 'a');
+  const spec = shellSpawn(command);
   let child;
   try {
-    // 不用 detached。Windows 上 detached 会给子进程 DETACHED_PROCESS（没有 console），
+    // Windows 上不能 detached：detached 会给子进程 DETACHED_PROCESS（没有 console），
     // powershell.exe 拿不到控制台就直接退出：实测 52ms、退出码 0、两个流都是空的。
     // 加 cmd /c 能绕过去拿到退出码，但 PowerShell 的输出进不了继承来的文件句柄。
-    // 不加也有限制：Node 把子进程放在 kill-on-close 的 job object 里，壳进程结束任务一起结束。
-    // 所以这里的边界是「活到壳结束」；要真正跨过壳，得让命令自己去脱离（远程主机用 nohup）。
-    child = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_PREFIX + command],
-      {
-        cwd: base,
-        windowsHide: true,
-        stdio: ['ignore', outFd, errFd], // 不用管道：父进程一走，管道会把子进程写日志写死
-      }
-    );
+    // 不加也有边界：Node 把子进程放在 kill-on-close 的 job object 里，壳进程结束任务一起结束。
+    // POSIX 上反过来必须 detached：单独一个进程组才能真正把一串子进程杀干净。
+    // 两边共同的边界还是「活到壳结束」，要跨过壳得让命令自己再脱离一次（远程主机用 nohup）。
+    child = spawn(spec.file, spec.args, {
+      cwd: base,
+      windowsHide: true,
+      detached: DETACH_JOB, // POSIX 上单独一个进程组，stop 时才能连它拉起来的一串一起杀
+      stdio: ['ignore', outFd, errFd], // 不用管道：父进程一走，管道会把子进程写日志写死
+      env: spawnEnv(),
+    });
   } finally {
     closeSync(outFd);
     closeSync(errFd);
   }
+  if (!child) throw new Error('起不来：' + spec.file);
   child.unref();
   const rec = {
     id,
@@ -757,7 +763,6 @@ async function startJob({ base, miniDir, command, name }) {
     exitCode: null,
     stopped: false,
   };
-  await saveJob(miniDir, rec);
   // 本进程活着的时候能拿到真实退出码；壳要是重启过，就只剩「进程还在不在」能判断，
   // 那时候 peek 会如实写「退出码未知」，不猜。
   const settle = (code, extra) => {
@@ -766,8 +771,11 @@ async function startJob({ base, miniDir, command, name }) {
     if (extra) rec.error = extra;
     saveJob(miniDir, rec).catch(() => {});
   };
+  // 监听必须挂在第一次 await 之前：spawn 失败的 error 是下一拍就发出的，
+  // 晚挂一步就成了 uncaught，整个壳跟着退出（Linux 上没有 powershell.exe 就是这种死法）。
   child.on('close', (code) => settle(code));
   child.on('error', (e) => settle(null, '无法启动：' + e.message));
+  await saveJob(miniDir, rec);
   return rec;
 }
 
@@ -810,7 +818,7 @@ function globToRegExp(pattern) {
       re += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
   }
-  return new RegExp('^' + re + '$', 'i');
+  return new RegExp('^' + re + '$', CASE_INSENSITIVE_FS ? 'i' : ''); // Windows/macOS 不区分大小写，Linux 区分
 }
 
 /** 递归列文件：跳过隐藏项、依赖和构建目录、二进制后缀、超大文件。 */
@@ -955,19 +963,19 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
       case 'shell': {
         const command = String(args.command ?? '').trim();
         if (!command) return { ok: false, text: '命令为空，未执行。', meta: '未执行' };
-        const r = await runProcess(
-          'powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_PREFIX + command],
-          { cwd: base, timeoutMs: clampTimeout(args.timeout_ms), signal }
-        );
+        const spec = shellSpawn(command);
+        const r = await runProcess(spec.file, spec.args, { cwd: base, timeoutMs: clampTimeout(args.timeout_ms), signal });
         const stdout = r.stdout.replace(/\s+$/, '');
         const stderr = r.stderr.replace(/\s+$/, '');
         const head = r.aborted ? '[已被用户中断]' : r.timedOut ? '[超时被终止]' : '';
         const text = [
           head,
           '[退出码 ' + (r.exitCode ?? '未知') + '，耗时 ' + (r.ms / 1000).toFixed(2) + ' 秒]',
-          stdout ? '标准输出：\n' + clip(stdout) : '标准输出：（空）',
-          stderr ? '标准错误：\n' + clip(stderr) : '',
+          // 这里不再先砍一刀：让入口那道压缩看到真实大小，超预算时才会把全文落盘。
+          // 在工具层先砍到 12000，fit 就以为「没超预算」，被砍掉的行既没落盘也没路径，
+          // 说明里那句「省略 N 行」就成了死路。
+          stdout ? '标准输出：\n' + stdout : '标准输出：（空）',
+          stderr ? '标准错误：\n' + stderr : '',
         ]
           .filter(Boolean)
           .join('\n');
@@ -983,10 +991,11 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         const raw = String(args.path ?? '');
         const file = await resolveRead(raw);
         try {
-          const text = await fs.readFile(file, 'utf8');
+          const { text, encoding } = await readTextFile(file);
           if (!text) return { ok: true, text: '（文件为空）', meta: '0 字符' };
           const page = paged(text, args, { numbered: true });
-          return { ok: true, text: page.body, meta: page.meta };
+          // 不是 UTF-8 的文件要说一声：模型据此知道按什么读，也不会以为是我们读坏了
+          return { ok: true, text: page.body, meta: page.meta + (encoding === 'utf-8' ? '' : ' · ' + encoding) };
         } catch (err) {
           return { ok: false, text: '读取失败：' + err.message, meta: '失败' };
         }
@@ -1040,11 +1049,78 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
             text: [
               '已起：' + rec.id + (rec.name ? '（' + rec.name + '）' : '') + ' pid=' + rec.pid,
               '日志：' + rec.log,
-              '下一步：action=peek id=' + rec.id + ' 看输出（完整日志用 read_file 读上面这个路径），要停用 action=stop。',
-              '它不占这一步：先去干别的，过几步再 peek。',
+              '下一步：action=wait id=' + rec.id + ' 等它结束或等日志出现某个词（timeout 秒、until 关键字）；只看一眼用 action=peek，停用 action=stop。',
+              '它不占这一步：先去干别的，过几步再 wait 或 peek。',
             ].join('\n'),
             meta: '已起 ' + rec.id,
           };
+        }
+        if (action === 'wait') {
+          const ref = String(args.id ?? args.name ?? '').trim();
+          if (!ref) return { ok: false, text: '要等哪个任务？给 id 或短名，先用 action=list 看有哪些。', meta: '未执行' };
+          let rec = await findJob(miniDir, ref);
+          if (!rec) return { ok: false, text: '没有这个任务：' + ref + '。用 action=list 看现有的。', meta: '没找到' };
+          const limit = Math.min(Math.max(Math.trunc(Number(args.timeout)) || JOB_WAIT_DEFAULT, 1), JOB_WAIT_MAX);
+          const until = String(args.until ?? '');
+          const lines = Math.min(Math.max(Math.trunc(Number(args.lines)) || JOB_TAIL_DEFAULT, 10), JOB_TAIL_MAX);
+          const waitStart = Date.now();
+          const deadline = waitStart + limit * 1000;
+          let out = await tailOf(rec.log, lines);
+          let err = await tailOf(rec.err, 10);
+          let st = jobState(rec);
+          let size = out.total + err.total;
+          let grown = Date.now(); // 日志最后一次变长的时刻：用它区分「在干活」和「卡住了」
+          let hit = false;
+          while (st.running && !signal?.aborted) {
+            if (until && (out.text + err.text).includes(until)) {
+              hit = true;
+              break;
+            }
+            const left = deadline - Date.now();
+            if (left <= 0) break;
+            await sleep(Math.min(1000, left));
+            // 退出码是 startJob 的闭包写盘的，必须重新读，不能拿旧快照判活
+            const fresh = await findJob(miniDir, rec.id);
+            if (fresh) rec = fresh;
+            st = jobState(rec);
+            out = await tailOf(rec.log, lines);
+            err = await tailOf(rec.err, 10);
+            const now = out.total + err.total;
+            if (now > size) {
+              size = now;
+              grown = Date.now();
+            }
+          }
+          if (signal?.aborted) {
+            return { ok: false, text: '已中断，没有继续等。' + rec.id + ' 还在后台跑，之后用 action=peek 看。', meta: '中断' };
+          }
+          const parts = [];
+          if (!st.running) {
+            parts.push(
+              '已结束：' + rec.id + (rec.name ? '（' + rec.name + '）' : '') +
+                ' 退出码 ' + (rec.exitCode === null ? '未知（进程被外部结束，或壳重启过）' : rec.exitCode) +
+                '，耗时 ' + st.elapsed + '（等了 ' + Math.round((Date.now() - waitStart) / 1000) + ' 秒）'
+            );
+          } else {
+            const idle = Math.max(0, Math.round((Date.now() - grown) / 1000));
+            parts.push('还在跑：' + rec.id + (rec.name ? '（' + rec.name + '）' : '') + ' 已跑 ' + st.elapsed + '，pid=' + rec.pid);
+            if (hit) {
+              parts.push('日志里已经出现「' + until + '」，但进程没退——可能在守端口，也可能只是收尾慢；下面的尾巴够判断就先动手。');
+            } else if (!size) {
+              // 一个字都没写出来时别说「还在长」：那不是慢，是连第一句都没跑到
+              parts.push('它还一个字没输出（已等 ' + idle + ' 秒）：可能正在加载或编译，也可能第一条命令就在等输入。');
+              parts.push(idle >= JOB_STALL_SEC ? '这么久没有任何输出，按卡住处理：看下面的尾巴，或者 stop 掉换个能超时的写法。' : '再等一轮看看；一直不写就不要干等。');
+            } else if (idle >= JOB_STALL_SEC) {
+              parts.push('日志已经 ' + idle + ' 秒一个字没长：这不是在忙，是卡在某一跳（连不上、等输入、等锁、DNS 不回来）。');
+              parts.push('再等下去也一样。要么按下面的尾巴判它卡在哪，要么 stop 掉换自带超时的写法（ssh 加 -o ConnectTimeout=10 -o ServerAliveInterval=5，curl 加 --max-time，ping 用 -w）。');
+            } else {
+              parts.push('日志 ' + idle + ' 秒前还在长，看着像在干活；真需要更久就加大 timeout 再等一轮。');
+            }
+          }
+          parts.push('日志：' + rec.log + '（' + out.total + ' 字节，这里给最后 ' + lines + ' 行，要全部用 read_file）');
+          parts.push(out.text ? '标准输出末尾：\n' + out.text : '标准输出：还没有内容');
+          if (err.text) parts.push('标准错误末尾：\n' + err.text);
+          return { ok: true, text: parts.join('\n'), meta: st.running ? '仍在运行' : '已结束 ' + (rec.exitCode ?? '?') };
         }
         if (action === 'peek' || action === 'stop') {
           const ref = String(args.id ?? args.name ?? '').trim();
@@ -1067,7 +1143,7 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
               ok: !after.running,
               text: before.running
                 ? after.running
-                  ? '发了 taskkill，进程还在：' + rec.id + ' pid=' + rec.pid + '。可能没响应，再 peek 确认一次。'
+                  ? '发了终止信号，进程还在：' + rec.id + ' pid=' + rec.pid + '。可能没响应，再 peek 确认一次。'
                   : '已停止：' + rec.id + '（日志留在 ' + rec.log + '）'
                 : '它已经结束了，不用停：' + rec.id,
               meta: after.running ? '仍在运行' : '已停止',
@@ -1085,7 +1161,7 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           if (err.text) parts.push('标准错误末尾：\n' + err.text);
           return { ok: true, text: parts.join('\n'), meta: st.running ? '运行中' : '已结束 ' + (rec.exitCode ?? '?') };
         }
-        return { ok: false, text: 'action 只认 start、list、peek、stop，收到的是：' + (action || '（空）'), meta: '未执行' };
+        return { ok: false, text: 'action 只认 start、list、peek、wait、stop，收到的是：' + (action || '（空）'), meta: '未执行' };
       }
 
       case 'web_search': {
@@ -1247,16 +1323,21 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         if (!oldText) return { ok: false, text: 'old 不能为空：要给出一段要被替换掉的原文。', meta: '未执行' };
         if (oldText === newText) return { ok: false, text: 'old 和 new 一模一样，没有改动。', meta: '未执行' };
         try {
-          const text = await fs.readFile(file, 'utf8');
-          const at = text.indexOf(oldText);
+          const { text, bom } = await readTextFile(file);
+          // 换行跟着文件走：模型给的基本是 LF，而文件可能是 CRLF。
+          // 不归一化的话 CRLF 文件永远「没有这段原文」，等于改不动。
+          const eol = eolOf(text);
+          const wantOld = withEol(oldText, eol);
+          const wantNew = withEol(newText, eol);
+          const at = text.indexOf(wantOld);
           if (at < 0) return { ok: false, text: '文件里没有这段原文：要原样照抄，缩进和换行都得对得上。', meta: '没找到' };
-          const second = text.indexOf(oldText, at + 1);
+          const second = text.indexOf(wantOld, at + 1);
           if (second >= 0) {
-            const times = text.split(oldText).length - 1;
+            const times = text.split(wantOld).length - 1;
             return { ok: false, text: '这段在文件里出现 ' + times + ' 次，不确定改哪一处：多带几行上下文，让它只出现一次。', meta: '不唯一' };
           }
-          const out = text.slice(0, at) + newText + text.slice(at + oldText.length);
-          await fs.writeFile(file, out, 'utf8');
+          const out = text.slice(0, at) + wantNew + text.slice(at + wantOld.length);
+          await writeTextFile(file, out, { bom }); // 原来有 BOM 就原样补回去，别把文件改出个新样子
           const line = text.slice(0, at).split('\n').length;
           return {
             ok: true,
@@ -1305,7 +1386,7 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         const file = inside(notebookDir, name);
         if (!file) return { ok: false, text: '名字无效：只能读笔记本文件夹里的文件。', meta: '拒绝' };
         try {
-          const text = await fs.readFile(file, 'utf8');
+          const { text } = await readTextFile(file);
           return { ok: true, text: text ? clip(text) : '（文件为空）', meta: text.length + ' 字符' };
         } catch {
           return {
@@ -1341,7 +1422,7 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
         let prefix = '';
         let created = false;
         try {
-          const current = await fs.readFile(file, 'utf8');
+          const { text: current } = await readTextFile(file);
           if (current && !current.endsWith('\n')) prefix = '\n';
         } catch {
           created = true; // 文件还不存在
@@ -1419,11 +1500,13 @@ export function createTools({ cwd, workspaceDir, notebookDir, memoryDir, miniDir
           if (only && !only.test(f.rel)) continue;
           let text;
           try {
-            text = await fs.readFile(f.abs, 'utf8');
+            const buf = await fs.readFile(f.abs);
+            if (buf.includes(0)) continue; // 二进制跳过：先看字节，省得白解一次
+            text = decodeBuffer(buf).text;
           } catch {
             continue;
           }
-          if (!text || text.indexOf('\u0000') >= 0) continue; // 二进制跳过
+          if (!text) continue;
           scanned++;
           const rows = text.split(/\r?\n/);
           let nextEmit = 0; // 已经输出到第几行，避免相邻命中把上下文重复吐一遍

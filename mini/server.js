@@ -14,6 +14,7 @@ import { Agent } from './agent.js';
 import { loadConfig, listModels, readSavedModel, readProviderOverride, saveProviderOverride, saveModel, readPricing, savePricing, readApproval } from './config.js';
 import { readSettings, saveSettings, limits, DEFAULTS } from './settings.js';
 import { visionModel } from './vision.js';
+import { decodeBuffer } from './util.js';
 import { exists, briefOf } from './util.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -805,7 +806,7 @@ const server = http.createServer(async (req, res) => {
         mtime: st.mtime.toISOString(),
         binary,
         truncated: st.size > LIMIT,
-        text: binary ? '' : head.toString('utf8'),
+        text: binary ? '' : decodeBuffer(head, { trimTail: true }).text, // 预览按实际编码解：GBK 文件不要显示成乱码
       });
     }
 

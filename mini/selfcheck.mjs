@@ -6,6 +6,15 @@ import { Agent } from '../mini/agent.js';
 import { appendEntries, readIndex, isDuplicate, normalizeFact, indexEntries } from '../mini/memory.js';
 import { buildMessages, foldPoint, repair, estimateTokens } from '../mini/session.js';
 import { toolDefinitions } from '../mini/tools.js';
+import { compress, compressNote } from '../mini/filter.js';
+import { IS_WIN } from '../mini/platform.js';
+
+// 自检本身就是双端跑的：命令按平台给，别拿 PowerShell 语法去喂 bash
+const BIG_CMD = IS_WIN
+  ? '1..400 | ForEach-Object { "sample " + $_ + " abcdefghijklmnopqrstuvwxyz" }'
+  : 'i=1; while [ $i -le 400 ]; do echo "sample $i abcdefghijklmnopqrstuvwxyz"; i=$((i+1)); done';
+const QUICK_CMD = IS_WIN ? "Start-Sleep -Milliseconds 300; 'READY-1'" : 'sleep 0.3; echo READY-1';
+const SLEEPER_CMD = IS_WIN ? "'READY-2'; Start-Sleep -Seconds 30" : 'echo READY-2; sleep 30';
 
 const base = path.join(os.tmpdir(), 'bareloop-selfcheck-' + process.pid);
 await fs.rm(base, { recursive: true, force: true });
@@ -195,6 +204,70 @@ ok('整组不够丢时返回 null，不切出半截工具调用');
 assert.ok(a.estimate([]) > 4000, '空上下文的估算也该有 tools schema 的量级（约 3.8k×1.2），实际 ' + a.estimate([]));
 assert.ok(a.estimate([{ role: 'user', content: 'x'.repeat(400) }]) > a.estimate([]) + 100, '消息很少时也不能把 tools 漏掉');
 ok('上下文估算包含 tools schema（空上下文 ' + a.estimate([]) + ' token）');
+
+// ── 8. 出口压缩：判断依据那一行不能在压缩里丢掉 ────────────────
+const filler = (n, tag) => Array.from({ length: n }, (_, i) => tag + ' 第 ' + i + ' 行 普通输出 abcdefghij');
+// 原故障场景：netstat 查 UDP 443，端口行夹在一大堆普通行中间
+const netstatLike = [...filler(120, 'ESTAB'), '  UDP    0.0.0.0:443          *:*          4884', ...filler(120, 'WAIT')].join('\n');
+const cz = compress(netstatLike, 3000);
+assert.ok(cz.meta, '超过预算要给出压缩说明');
+assert.ok(cz.text.includes('0.0.0.0:443'), '中间那行端口必须留下，它就是判断依据：' + cz.text.slice(0, 200));
+assert.ok(compressNote(cz.meta).includes('省略'), '说明里要写清省略了多少行：' + compressNote(cz.meta));
+ok('压缩保住中间的 0.0.0.0:443（原故障场景），并交代省略多少行');
+
+// 报错要排在普通地址行前面抢预算，不能被一串带时间戳的行挤掉
+const noisy = [];
+for (let i = 0; i < 200; i++) noisy.push('2026-12-10 10:' + String(i % 60).padStart(2, '0') + ':00 INFO 心跳 127.0.0.' + (i % 250));
+noisy.splice(120, 0, '2026-12-10 10:20:00 ERROR 连接被拒绝 ECONNREFUSED 117.36.132.200:8787');
+const ce = compress(noisy.join('\n'), 3000);
+assert.ok(ce.text.includes('ECONNREFUSED'), '报错行必须留下：' + ce.text.slice(0, 200));
+ok('报错行优先于普通地址行进入关键行');
+
+assert.strictEqual(compress(netstatLike, 3000).text, cz.text, '同样输入必须同样输出（否则缓存和复现都废）');
+const cl = compress('x'.repeat(9000), 800);
+assert.ok(cl.text.trim().length > 0, '不能压成空：空输出会让模型以为命令没跑');
+assert.ok(cl.meta && cl.meta.long, '超长行被截断也要在说明里交代');
+ok('压缩确定性、永不为空，超长行截断有交代');
+
+const smallOut = compress('Listening on 8787\nok', 6000);
+assert.strictEqual(smallOut.text, 'Listening on 8787\nok');
+assert.strictEqual(smallOut.meta, null);
+ok('装得下的输出原样通过，不加压缩说明');
+
+// 大 shell 输出必须落盘：说明里写的「省略 N 行」得有条路回去，否则只是把丢数据说出来了
+a.filterOff = true; // 这一段只验工程层和落盘，不去连模型
+const bigShell = await a.execute('shell', { command: BIG_CMD });
+assert.ok(bigShell.text.length > 12000, '这段输出应当超预算，实际 ' + bigShell.text.length);
+const fitted = await a.fit(bigShell, 'shell');
+assert.ok(fitted.includes('完整内容已存到'), '超预算要给落盘路径：' + fitted.slice(0, 200));
+const savedPath = (fitted.match(/完整内容已存到 (.+?)，/) || [])[1];
+const savedText = await fs.readFile(savedPath, 'utf8');
+assert.ok(savedText.includes('sample 350 '), '落盘的必须是完整输出，中间那段也在');
+assert.ok(fitted.includes('0.0.0.0') || fitted.includes('保留') || fitted.includes('sample 1 '), '落盘之余仍要留首段');
+ok('大 shell 输出落盘 + 首段保留，被省略的行有路径可回');
+
+// ── 9. job wait：等得到结束，也等得到关键字 ────────────────────
+const jq = await a.execute('job', { action: 'start', command: QUICK_CMD, name: 'quick' });
+assert.ok(jq.ok, '起后台任务应成功：' + jq.text);
+const jw = await a.execute('job', { action: 'wait', id: 'quick', timeout: 30 });
+assert.ok(jw.ok && jw.text.includes('已结束'), 'wait 应等到进程结束：' + jw.text);
+assert.ok(jw.text.includes('READY-1'), 'wait 返回时要把尾部输出带上：' + jw.text);
+ok('job wait 等到进程结束，并带回尾部输出');
+
+const jq2 = await a.execute('job', { action: 'start', command: SLEEPER_CMD, name: 'sleeper' });
+assert.ok(jq2.ok, '起第二个任务应成功：' + jq2.text);
+const t1 = Date.now();
+const jw2 = await a.execute('job', { action: 'wait', id: 'sleeper', timeout: 12, until: 'READY-2' });
+assert.ok(jw2.ok && jw2.text.includes('日志里已经出现'), 'until 命中应提前返回：' + jw2.text);
+assert.ok(Date.now() - t1 < 8000, 'until 命中就该立刻返回，实际等了 ' + (Date.now() - t1) + ' ms');
+await a.execute('job', { action: 'stop', id: 'sleeper' });
+ok('job wait 命中 until 立刻返回，不等进程退出（卡住时也能拿到尾巴）');
+
+const jw3 = await a.execute('job', { action: 'wait', timeout: 5 });
+assert.strictEqual(jw3.ok, false, '不给 id 应当拒绝');
+const jw4 = await a.execute('job', { action: 'wait', id: '没有这个任务', timeout: 5 });
+assert.strictEqual(jw4.ok, false, '找不到任务应当说清楚');
+ok('job wait 缺 id / 找不到任务都直接说清，不干等');
 
 await fs.rm(base, { recursive: true, force: true });
 console.log('\n全部通过');

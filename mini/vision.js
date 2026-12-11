@@ -4,6 +4,7 @@
  * 想换模型：设 MINI_VISION_MODEL，或在 .mini/vision 里写一个模型名。
  */
 import { execFile } from 'node:child_process';
+import { IS_WIN } from './platform.js';
 import { readSettings } from './settings.js';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -56,9 +57,49 @@ function runPowerShell(script, timeout) {
   });
 }
 
-/** 大图缩到长边 1600 的 JPEG，返回临时文件路径。 */
+/** ImageMagick 在哪（POSIX 上缩图要用）：magick 是 7.x，convert 是 6.x。 */
+function magickBin() {
+  for (const p of [
+    '/usr/bin/magick', '/usr/local/bin/magick', '/opt/homebrew/bin/magick',
+    '/usr/bin/convert', '/usr/local/bin/convert', '/opt/homebrew/bin/convert',
+  ]) {
+    try {
+      fs.accessSync(p, fs.constants.X_OK);
+      return p;
+    } catch {
+      /* 试下一个 */
+    }
+  }
+  return null;
+}
+
+/**
+ * 大图缩到长边 1600 的 JPEG，返回临时文件路径；缩不了返回 null。
+ * Windows 用系统自带的 System.Drawing（PowerShell，不用装东西）；
+ * Linux/macOS 找 ImageMagick。两个都没有就返回 null——宁可直接发原图，
+ * 也别因为缩图失败让整张图看不了。
+ */
 async function shrink(file) {
   const out = path.join(os.tmpdir(), 'mini-img-' + process.pid + '-' + Date.now() + '.jpg');
+  if (!IS_WIN) {
+    const bin = magickBin();
+    if (!bin) return null;
+    try {
+      // 没有 shell，所以 1600x1600> 里的 > 不会被当成重定向
+      await new Promise((resolve, reject) => {
+        execFile(bin, [file, '-resize', '1600x1600>', '-quality', '85', out], { timeout: 60000 }, (err, stdout, stderr) => {
+          if (err) {
+            err.stderr = String(stderr || '');
+            reject(err);
+          } else resolve();
+        });
+      });
+    } catch (err) {
+      await fsp.unlink(out).catch(() => {});
+      throw new Error('图片太大，缩图也失败了：' + (String(err.stderr || '').split('\n')[0] || err.message));
+    }
+    return out;
+  }
   const q = (s) => String(s).replace(/'/g, "''");
   const script =
     "Add-Type -AssemblyName System.Drawing; " +
@@ -98,9 +139,12 @@ export async function describeImage({ config, file, question, miniDir, signal })
   let type = mime;
   let tmp = '';
   if (st.size > SHRINK_OVER) {
-    tmp = await shrink(file);
-    data = await fsp.readFile(tmp);
-    type = 'image/jpeg';
+    const small = await shrink(file); // 缩不了就是 null：直接发原图，别让图片看不了
+    if (small) {
+      tmp = small;
+      data = await fsp.readFile(tmp);
+      type = 'image/jpeg';
+    }
   }
 
   try {

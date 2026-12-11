@@ -6,7 +6,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import fsSync from 'node:fs';
 import { execFile } from 'node:child_process';
+import { decodeBuffer } from './util.js';
+import { IS_WIN, spawnEnv } from './platform.js';
 
 const MAX_BYTES = 48 * 1024 * 1024; // 超过就不读了，读进来也是浪费时间
 const MAX_ROWS = 300; // 每个 sheet 最多输出多少行
@@ -39,7 +42,8 @@ export function unzip(buf) {
     const extraLen = buf.readUInt16LE(off + 30);
     const commentLen = buf.readUInt16LE(off + 32);
     const localOff = buf.readUInt32LE(off + 42);
-    const name = buf.toString('utf8', off + 46, off + 46 + nameLen);
+    // 老压缩工具按本地代码页（中文 Windows 就是 GBK）存文件名，按 UTF-8 解会整串乱码
+    const name = decodeBuffer(buf.subarray(off + 46, off + 46 + nameLen)).text;
     // 本地头里的名字/扩展域长度不一定和中央目录一致，必须按本地头算数据起点
     const lNameLen = buf.readUInt16LE(localOff + 26);
     const lExtraLen = buf.readUInt16LE(localOff + 28);
@@ -82,19 +86,13 @@ function tidy(text) {
 const isZip = (buf) => buf.length > 4 && buf.readUInt32LE(0) === 0x04034b50;
 const isOle = (buf) => buf.length > 8 && buf.readUInt32LE(0) === 0xe011cfd0;
 
-/** 文本解码：优先 UTF-8，替换符太多就按 GBK 再试一次。 */
+/**
+ * 文本解码：优先 UTF-8，出现替换符就按 GB18030 再试一次。
+ * 实现已经并到 util.decodeBuffer，读文件、读子进程输出、读网页共用一套判定，
+ * 免得同一个 GBK 文件在 read_file 里正常、在 grep 里乱码。
+ */
 export function decodeText(buf) {
-  const s = buf.toString('utf8').replace(/^\uFEFF/, '');
-  const bad = (s.match(/\uFFFD/g) || []).length;
-  if (bad && bad / s.length > 0.002) {
-    try {
-      const gbk = new TextDecoder('gbk').decode(buf);
-      if (!(gbk.match(/\uFFFD/g) || []).length) return gbk;
-    } catch {
-      /* 没有 gbk 解码器就按 utf8 */
-    }
-  }
-  return s;
+  return decodeBuffer(buf).text;
 }
 
 // ── docx ─────────────────────────────────────────────────────
@@ -499,6 +497,95 @@ async function viaWord(file, tmpDir) {
   return text;
 }
 
+/** 把 execFile 包成 Promise：回调风格在 async 里到处嵌套，读不动。 */
+function execFileP(file, args, opts) {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, opts, (err, stdout, stderr) => {
+      if (err) {
+        err.stderr = String(stderr || '');
+        reject(err);
+        return;
+      }
+      resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+    });
+  });
+}
+
+/** LibreOffice 在哪：环境变量 SOFFICE 优先，其次几个常见安装位置。没有就返回 null。 */
+function sofficeBin() {
+  const cands = [
+    process.env.SOFFICE,
+    '/usr/bin/soffice',
+    '/usr/local/bin/soffice',
+    '/opt/libreoffice/program/soffice',
+    '/snap/bin/soffice',
+    '/snap/bin/libreoffice',
+    '/Applications/LibreOffice.app/Contents/MacOS/soffice',
+  ];
+  for (const p of cands) {
+    if (!p) continue;
+    try {
+      fsSync.accessSync(p, fsSync.constants.X_OK);
+      return p;
+    } catch {
+      /* 试下一个 */
+    }
+  }
+  return null;
+}
+
+/**
+ * .doc 在 Linux/macOS 上借 LibreOffice 转成 docx 再走纯解析。
+ * Word 的 COM 只有 Windows 有；这边等价物就是 soffice --convert-to。
+ */
+async function viaSoffice(file, tmpDir) {
+  const bin = sofficeBin();
+  if (!bin) {
+    throw new Error(
+      '这台机器上没有能转 .doc 的工具（Windows 用本机 Word，Linux/macOS 要 libreoffice）。' +
+        '装上 libreoffice（Debian/Ubuntu：apt install libreoffice-writer），或者把文件另存成 .docx——' +
+        'docx 是纯解析，不需要外部程序。'
+    );
+  }
+  const st = await fs.stat(file).catch(() => null);
+  const key = st ? file + '|' + st.size + '|' + st.mtimeMs : file;
+  const hit = WORD_CACHE.get(key);
+  if (hit) return hit;
+  // 每次转一个独立目录：同时转两份同名文件也不会互相盖掉
+  const outDir = path.join(tmpDir, 'soffice-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
+  await fs.mkdir(outDir, { recursive: true });
+  try {
+    await execFileP(bin, ['--headless', '--norestore', '--convert-to', 'docx', '--outdir', outDir, file], {
+      timeout: 120000,
+      maxBuffer: 8 * 1024 * 1024,
+      // 没有 HOME 时 soffice 起不来；临时目录兜一个
+      env: spawnEnv({ HOME: process.env.HOME || outDir }),
+    });
+    const produced = path.join(outDir, path.basename(file).replace(/\.[^.]+$/, '') + '.docx');
+    let buf;
+    try {
+      buf = await fs.readFile(produced);
+    } catch {
+      const got = await fs.readdir(outDir).catch(() => []);
+      throw new Error('LibreOffice 没转出 docx（输出目录里是：' + (got.join('、') || '空') + '）');
+    }
+    const text = docxToText(buf);
+    if (WORD_CACHE.size > 8) WORD_CACHE.clear();
+    WORD_CACHE.set(key, text);
+    return text;
+  } catch (err) {
+    if (err.killed) throw new Error('LibreOffice 转换超时（120 秒）');
+    throw new Error('LibreOffice 转换失败：' + (String(err.stderr || '').split('\n')[0] || err.message));
+  } finally {
+    await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** .doc 走哪条路：Windows 用 Word，其他平台用 LibreOffice。 */
+function docToText(file, tmpDir) {
+  return IS_WIN ? viaWord(file, tmpDir) : viaSoffice(file, tmpDir);
+}
+
 // ── 入口 ─────────────────────────────────────────────────────
 
 const TEXT_EXT = new Set([
@@ -512,7 +599,7 @@ const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
  * tmpDir 是 Word 兜底时放中间文件的地方。
  */
 export async function extractDocument(file, { tmpDir } = {}) {
-  file = path.resolve(file); // 统一成 Windows 反斜杠：Word 会把正斜杠的路径当 URL
+  file = path.resolve(file); // 统一成绝对路径：Word 会把正斜杠当 URL，soffice 也只认真实路径
   const st = await fs.stat(file);
   if (!st.isFile()) throw new Error('不是文件：' + file);
   if (st.size > MAX_BYTES) {
@@ -527,7 +614,7 @@ export async function extractDocument(file, { tmpDir } = {}) {
   if (ext === '.xlsx' || ext === '.xlsm') return { kind: 'xlsx', text: xlsxToText(buf) };
   if (ext === '.pptx') return { kind: 'pptx', text: pptxToText(buf) };
   if (ext === '.doc') {
-    return { kind: 'doc', text: await viaWord(file, dir) };
+    return { kind: 'doc', text: await docToText(file, dir) };
   }
   if (ext === '.pdf') {
     // Identity-H/V 说明字体是 CID 编码（中文 PDF 十有八九），直接抠字节一定是乱码，别浪费那一步
@@ -536,7 +623,8 @@ export async function extractDocument(file, { tmpDir } = {}) {
     if (pure && !looksGarbled(pure)) return { kind: 'pdf', text: pure };
     if (pure) return { kind: 'pdf', text: pure };
     throw new Error(
-      '这个 PDF 的文字层是 CID 编码（中文子集字体或扫描件），现在取不出字。用 Word 打开另存成 docx 再读最省事。'
+      '这个 PDF 的文字层是 CID 编码（中文子集字体或扫描件），现在取不出字。用 Word / LibreOffice 打开另存成 docx 再读最省事；' +
+        'Linux 上也可以用 pdftotext（poppler-utils）先转一遍。'
     );
   }
   if (ext === '.htm' || ext === '.html') return { kind: 'html', text: htmlToText(decodeText(buf)) };

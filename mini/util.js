@@ -42,3 +42,73 @@ export function sessionStamp(id) {
     '-' + p(at.getMilliseconds(), 3)
   );
 }
+
+// ── 文本解码：子进程输出和文件读取共用 ─────────────────────────
+
+let gbkDecoder = null;
+
+/**
+ * 末尾被截断的多字节序列：一次读窗口正好切在汉字中间时，UTF-8 会多出一个 U+FFFD。
+ * 不先剪掉它，就会把一段正常的 UTF-8 误判成 GBK。
+ */
+function trimIncompleteUtf8(buf) {
+  let k = 0;
+  while (k < 3 && k < buf.length && (buf[buf.length - 1 - k] & 0xc0) === 0x80) k++; // 跳过续字节
+  if (k >= buf.length) return buf;
+  const lead = buf[buf.length - 1 - k];
+  const need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+  return need > k + 1 ? buf.subarray(0, buf.length - 1 - k) : buf;
+}
+
+/**
+ * 字节 → 文本：先按 UTF-8，出现替换符就按 GB18030（GBK 的超集）再解一次，
+ * 两个都不成才退回 latin1（字节一一对应，至少不会丢内容）。
+ * 为什么不能只按 UTF-8：GBK 文件、chcp 936 的工具输出按 UTF-8 解全是 U+FFFD，
+ * 写完就不可逆——中文直接烂在文件里。
+ */
+export function decodeBuffer(buf, { trimTail = false } = {}) {
+  let bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf ?? '');
+  if (!bytes.length) return { text: '', encoding: 'utf-8' };
+  if (trimTail) bytes = trimIncompleteUtf8(bytes);
+  const strip = (s) => s.replace(/^\uFEFF/, '');
+  const utf8 = strip(bytes.toString('utf8'));
+  if (!utf8.includes('\uFFFD')) return { text: utf8, encoding: 'utf-8' };
+  try {
+    gbkDecoder ||= new TextDecoder('gb18030');
+    const gbk = strip(gbkDecoder.decode(bytes));
+    if (!gbk.includes('\uFFFD')) return { text: gbk, encoding: 'gb18030' };
+    // 两边都有残字：取残字少的那个，平手按 UTF-8
+    const count = (s) => (s.match(/\uFFFD/g) || []).length;
+    return count(gbk) < count(utf8) ? { text: gbk, encoding: 'gb18030' } : { text: utf8, encoding: 'utf-8' };
+  } catch {
+    return { text: utf8, encoding: 'utf-8' };
+  }
+}
+
+/** UTF-8 BOM 记下来：读的时候去掉，写回去要原样补上，不然文件被我们改了一次就变形。 */
+export function hasBom(buf) {
+  return buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+}
+
+/** 读文本文件：BOM 摘掉，编码自动认，返回实际用的编码和 BOM 情况。 */
+export async function readTextFile(file) {
+  const buf = await fs.readFile(file);
+  const bom = hasBom(buf);
+  const { text, encoding } = decodeBuffer(buf);
+  return { text, encoding, bom };
+}
+
+/** 写回文本：原来有 BOM 就补回去，没有就不加。换行一个字都不动。 */
+export async function writeTextFile(file, text, { bom = false } = {}) {
+  await fs.writeFile(file, (bom ? '\uFEFF' : '') + text, 'utf8');
+}
+
+/** 文件用的是什么换行：有 CRLF 就按 CRLF，否则 LF。 */
+export function eolOf(text) {
+  return String(text).includes('\r\n') ? '\r\n' : '\n';
+}
+
+/** 把一段文本的换行统一成 eol——模型给的 old/new 基本都是 LF，而文件可能是 CRLF。 */
+export function withEol(text, eol) {
+  return String(text).replace(/\r\n/g, '\n').replace(/\n/g, eol);
+}

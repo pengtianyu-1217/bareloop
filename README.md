@@ -39,7 +39,11 @@
 ## 环境要求
 
 - Node.js 18 或更高（用到全局 `fetch`）
-- Windows 上按 PowerShell 5.1 设计，工具描述里注明命令用 `;` 串联。Linux / macOS 未测试
+- 平台：Windows、Linux、macOS 跑同一份代码，差异全收在 `mini/platform.js`
+  - Windows：`shell` 走 PowerShell 5.1，多条命令用 `;` 串联，不要用 `&&`；输出编码由命令前缀钉成 UTF-8
+  - Linux / macOS：`shell` 走 `$SHELL`（找不到就 `/bin/bash`，再不行 `/bin/sh`），`;` 和 `&&` 都能用；没设 `LANG` 时子进程按 `C.UTF-8` 起
+  - 可选外部程序：`.doc` 转换 Windows 用本机 Word、Linux/macOS 用 libreoffice（`soffice`）；大图缩图 Windows 用 System.Drawing、其他平台用 ImageMagick（`magick` / `convert`）。缺了不影响主流程：`.doc` 会直接说清缺什么，大图原样发出去
+- 文本编码：读文件、读子进程输出、读网页都先试 UTF-8，出现替换符再按 GB18030 解；UTF-8 BOM 读时摘掉、写回时补上；`edit_file` 的换行跟着文件原有的 CRLF / LF 走
 - 模型服务需要支持 `tools` 调用和流式
 
 ```bash
@@ -168,8 +172,8 @@ docs/           架构说明与性能实测
 
 | 工具 | 说明 |
 | --- | --- |
-| `shell` | 执行 PowerShell，多条命令用 `;` 串联 |
-| `job` | 后台任务：`action=start` 起、`peek` 看尾部输出、`stop` 停、`list` 列 |
+| `shell` | 执行命令：Windows 是 PowerShell 5.1（多条用 `;` 串联），Linux/macOS 是 bash（`;` 和 `&&` 都行） |
+| `job` | 后台任务：`action=start` 起、`wait` 等（可带 `timeout` / `until`）、`peek` 看尾部输出、`stop` 停、`list` 列 |
 | `read_file` / `write_file` / `edit_file` | 读写文本文件，`read_file` 输出带行号；修改已有文件走 `edit_file`，只给要替换的片段 |
 | `grep` / `glob` | 按内容找、按文件名找；`grep` 的 `path` 指向单个文件时只扫该文件 |
 | `read_doc` | Word、Excel、PowerPoint、PDF、html、zip 转文本 |
@@ -181,9 +185,9 @@ docs/           架构说明与性能实测
 | `memory_read` / `memory_write` | 长期记忆。索引有硬上限，细节写 `topics/`；重复的事实（一模一样或被包含）会被跳过 |
 | `finish` | 声明完成，附结论和值得长期记住的事实 |
 
-工具结果进上下文前经过 `filter.js`：先做确定性压缩（去 ANSI、合并重复行、超长保头保尾），压缩后仍超过 2500 token 的大结果再花一次模型调用抽取关键事实。`read_file` 与 `read_doc` 原样放行，它们本身已按 offset 分段。
+工具结果进上下文前经过 `filter.js`，做的是确定性压缩：去 ANSI、折叠连续空行、相邻重复行只记次数、超长行保头保尾；超预算时按「首段 / 关键行 / 末段」三段保留，关键行分两档取（先报错、拒绝、超时、退出码，再地址、端口和连接状态），形状相同的地址行合并成一行并注明「同类 N 行」；装不下就等距抽，不取开头那几行。省略了多少行写进结果本身，`shell` 的输出也不再在工具层预截断——超预算时整段落盘，缺的行有路径可回。压缩永不把有内容的输出压成空——实测 `netstat` 查 UDP 443 那次按字符砍中间砍成了空，模型据此误判「参数没生效」，多绕两轮。压完仍超过 2500 token 的大结果才花一次模型调用抽事实；模型若答「无关键内容」，就退回工程层的结果，不空手交回去。`read_file` 与 `read_doc` 原样放行，它们本身已按 offset 分段。
 
-`job` 是这套工具里唯一带时间维度的一个：`action=start` 起任务时 stdio 直接落到日志文件（不用管道——父进程一走，管道会把子进程卡死），所以这一步结束之后它还在跑。它**没有**用 `detached`：Windows 上 `detached` 会给子进程 `DETACHED_PROCESS`，`powershell.exe` 拿不到控制台就立刻退出（实测 52 ms、退出码 0、两个流都空），经 `cmd /c` 能拿到退出码但 PowerShell 的输出进不了继承的句柄。代价是不加 `detached` 时 Node 把子进程放在 kill-on-close 的 job object 里，壳进程结束任务一起结束——要跨壳存活，得让命令自己再脱离一次（远程主机用 `nohup`）。`peek` 只读日志最后几十行，`stop` 走同一套 `taskkill /T /F`，登记写在 `.mini/jobs/`。退出码只有在本进程活着时才拿得到；壳重启过就只剩 `process.kill(pid, 0)` 判断进程还在不在，拿不到时 `peek` 如实写「未知」，不猜。
+`job` 是这套工具里唯一带时间维度的一个：`action=start` 起任务时 stdio 直接落到日志文件（不用管道——父进程一走，管道会把子进程卡死），所以这一步结束之后它还在跑。要不要 `detached` 分平台：Windows 上**不能**用它——`detached` 会给子进程 `DETACHED_PROCESS`，`powershell.exe` 拿不到控制台就立刻退出（实测 52 ms、退出码 0、两个流都空），经 `cmd /c` 能拿到退出码但 PowerShell 的输出进不了继承的句柄，代价是不加 `detached` 时 Node 把子进程放在 kill-on-close 的 job object 里，壳进程结束任务一起结束；POSIX 上反过来**必须**用它，子进程自成进程组，`stop` 才能把命令拉起来的一串一起杀掉。两边共同的边界是「活到壳结束」，要跨壳存活得让命令自己再脱离一次（远程主机用 `nohup`）。`action=wait` 补的是「等」这一维：给 `timeout` 秒和可选的 `until` 关键字，进程退出、日志出现关键字、到点三者哪个先到就返回，并把最后几十行一起带上；到点还没结束时它说明日志多少秒没有增长——卡在某一跳（ssh 握手、等锁、等端口）和「只是慢」由此分得开。`peek` 只读日志最后几十行，`stop` 在 Windows 走 `taskkill /T /F`、在 POSIX 给整个进程组发 `SIGTERM`，登记写在 `.mini/jobs/`。退出码只有在本进程活着时才拿得到；壳重启过就只剩 `process.kill(pid, 0)` 判断进程还在不在，拿不到时 `peek` 如实写「未知」，不猜。
 
 ## 环境变量
 

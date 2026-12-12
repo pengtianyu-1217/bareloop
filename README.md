@@ -69,21 +69,27 @@ bareloop.exe --dir D:\项目  # 数据写到别处
 
 ## 配置
 
-第一次启动会问三行——服务地址、密钥、模型名（密钥输入不回显）——写进 `.mini/provider.json`，以后直接进，不再问。
+第一次启动问三行，填完就不再问：
 
-改配置三个入口，改的都是这份文件：
+| 问什么 | 填什么 |
+| --- | --- |
+| 服务地址 | 供应商给的接口根，形如 `https://api.example.com/v1`。后面那段 `/chat/completions` 程序自己接，别自己加 |
+| 密钥 | 那家服务商控制台里发的一串 |
+| 模型名 | 供应商文档里的模型 id。要能调工具（tools）、能流式返回，否则跑不起来 |
 
-- `bareloop setup`：重问一遍，方括号里是现在生效的值，只改想改的那项
+密钥输入时不回显。三行都填了写进 `.mini/provider.json`（只有本机可读）。
+
+填错了重来，三个办法改的都是这一份：
+
+- `bareloop setup`：重问一遍，方括号里是现在生效的值，只改要改的那项
 - 网页「设置 → 模型服务」
-- 删掉 `.mini/provider.json` 再启动
+- 删掉 `.mini/provider.json` 再启动，等于从来没配过
 
-模型服务要兼容 OpenAI 的 `/chat/completions`，并且支持 `tools` 调用和流式返回。
+本机装过 MiniMax 客户端的话，问的那三行默认值会从它的配置里带出来，一路回车就行。
 
-**环境变量优先于文件**：`MINI_BASE_URL` / `MINI_API_KEY` / `MINI_MODEL` 三个都设了就按环境变量走，也不再问。适合写进启动脚本或容器。
+想把这三项交给启动脚本或容器管，就设 `MINI_BASE_URL`、`MINI_API_KEY`、`MINI_MODEL`，三个都设了连问答都跳过。
 
-**沿用本机 MiniMax 配置**：还没有 `.mini/provider.json` 时，问答的默认值取 `~/.minimax/config.yaml` 里 `custom_provider` 下的一段（`MINI_PROVIDER` 指定哪一段，默认 `commandcode`；`MINI_CONFIG` 改配置文件路径）。回车采用，也可以手填覆盖。
-
-其余运行参数（步数上限、墙钟、压缩线、审批档位、单价、外观）在网页设置面板里改，存 `.mini/settings.json`，环境变量优先，范围见 `mini/settings.js`。
+其余运行参数——每轮最多跑几步、单轮限时多久、上下文到多长开始压缩、审批档位、外观、单价（折算花费用，选填）——在网页「设置」里改，存 `.mini/settings.json`，下一轮就生效，不用重启。
 
 ## 数据在哪
 

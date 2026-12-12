@@ -30,17 +30,18 @@ export function dayString(d = new Date()) {
  * 精度必须和会话 id 一致（毫秒），否则同一秒里开的两个会话会共用一本笔记。
  */
 export function sessionStamp(id) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z$/.exec(String(id || ''));
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z(?:-([a-z0-9]+))?$/.exec(String(id || ''));
   const fallback = String(id || 'session').replace(/[^\w-]/g, '-');
   if (!m) return fallback;
   const at = new Date(m[1] + '-' + m[2] + '-' + m[3] + 'T' + m[4] + ':' + m[5] + ':' + m[6] + '.' + m[7] + 'Z');
   if (Number.isNaN(at.getTime())) return fallback;
   const p = (n, w = 2) => String(n).padStart(w, '0');
-  return (
+  const stamp =
     at.getFullYear() + '-' + p(at.getMonth() + 1) + '-' + p(at.getDate()) +
     '-' + p(at.getHours()) + '-' + p(at.getMinutes()) + '-' + p(at.getSeconds()) +
-    '-' + p(at.getMilliseconds(), 3)
-  );
+    '-' + p(at.getMilliseconds(), 3);
+  // 撞过车的 id 带后缀：笔记本名也要带上，否则同毫秒的两个会话共用一本笔记
+  return m[8] ? stamp + '-' + m[8] : stamp;
 }
 
 // ── 文本解码：子进程输出和文件读取共用 ─────────────────────────
@@ -63,8 +64,8 @@ function trimIncompleteUtf8(buf) {
 /**
  * 字节 → 文本：先按 UTF-8，出现替换符就按 GB18030（GBK 的超集）再解一次，
  * 两个都不成才退回 latin1（字节一一对应，至少不会丢内容）。
- * 为什么不能只按 UTF-8：GBK 文件、chcp 936 的工具输出按 UTF-8 解全是 U+FFFD，
- * 写完就不可逆——中文直接烂在文件里。
+ * 只按 UTF-8 解会坏掉 GBK 文件：chcp 936 的工具输出解出来全是 U+FFFD，
+ * 写回之后中文不可逆地损坏。
  */
 export function decodeBuffer(buf, { trimTail = false } = {}) {
   let bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf ?? '');
@@ -108,7 +109,7 @@ export function eolOf(text) {
   return String(text).includes('\r\n') ? '\r\n' : '\n';
 }
 
-/** 把一段文本的换行统一成 eol——模型给的 old/new 基本都是 LF，而文件可能是 CRLF。 */
+/** 把一段文本的换行统一成 eol。模型给的 old/new 基本都是 LF，文件可能是 CRLF。 */
 export function withEol(text, eol) {
   return String(text).replace(/\r\n/g, '\n').replace(/\n/g, eol);
 }

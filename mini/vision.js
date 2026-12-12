@@ -24,7 +24,7 @@ const MIME = {
   '.bmp': 'image/bmp',
 };
 const DEFAULT_ASK =
-  '把这张图里有什么说清楚：主体、画面里的文字（原文照抄）、如果是界面就说明布局和各个区域、颜色和状态。看不清就说看不清，不要猜。';
+  '把这张图里有什么说清楚：主体、画面里的文字（原文照抄）、如果是界面就说明布局和各个区域、颜色和状态。看不清就写看不清。';
 
 /** 这个路径看着是不是图片。 */
 export function isImage(file) {
@@ -76,8 +76,8 @@ function magickBin() {
 /**
  * 大图缩到长边 1600 的 JPEG，返回临时文件路径；缩不了返回 null。
  * Windows 用系统自带的 System.Drawing（PowerShell，不用装东西）；
- * Linux/macOS 找 ImageMagick。两个都没有就返回 null——宁可直接发原图，
- * 也别因为缩图失败让整张图看不了。
+ * Linux/macOS 找 ImageMagick。两个都没有就返回 null，直接发原图，
+ * 缩图失败不影响看图。
  */
 async function shrink(file) {
   const out = path.join(os.tmpdir(), 'mini-img-' + process.pid + '-' + Date.now() + '.jpg');
@@ -139,7 +139,7 @@ export async function describeImage({ config, file, question, miniDir, signal })
   let type = mime;
   let tmp = '';
   if (st.size > SHRINK_OVER) {
-    const small = await shrink(file); // 缩不了就是 null：直接发原图，别让图片看不了
+    const small = await shrink(file); // 缩不了返回 null：直接发原图
     if (small) {
       tmp = small;
       data = await fsp.readFile(tmp);

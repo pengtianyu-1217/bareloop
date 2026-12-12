@@ -9,7 +9,7 @@ import { toolDefinitions } from '../mini/tools.js';
 import { compress, compressNote } from '../mini/filter.js';
 import { IS_WIN } from '../mini/platform.js';
 
-// 自检本身就是双端跑的：命令按平台给，别拿 PowerShell 语法去喂 bash
+// 自检在两个平台都跑：命令按平台给出；PowerShell 语法喂给 bash 会失败
 const BIG_CMD = IS_WIN
   ? '1..400 | ForEach-Object { "sample " + $_ + " abcdefghijklmnopqrstuvwxyz" }'
   : 'i=1; while [ $i -le 400 ]; do echo "sample $i abcdefghijklmnopqrstuvwxyz"; i=$((i+1)); done';
@@ -111,7 +111,7 @@ ok('记忆写入按归一化去重（原样重复）');
 // 真实的一对重复：换说法也应该被挡
 const pairA = 'mini 内核的 sources/index.json 有读-改-写竞争：web_search 和 fetch_url 被误列为只读工具（agent.js:20），并行时会互相覆盖来源库条目。';
 const pairB = 'mini 内核里 web_search / fetch_url 被列进 READONLY_TOOLS 但会写 sources/index.json，并行执行时来源库互相覆盖、sN 编号丢失。';
-assert.ok(!isDuplicate(normalizeFact(pairA), normalizeFact(pairB)), '换说法的两条不自动合并：宁可留下也不静默丢事实');
+assert.ok(!isDuplicate(normalizeFact(pairA), normalizeFact(pairB)), '换说法的两条不自动合并：保留多余条目，不静默丢事实');
 assert.ok(isDuplicate(normalizeFact('索引上限 40 条且每次注入'), normalizeFact('索引上限 40 条且每次注入 / 2 KB，超了先合并')), '被完整包含的短事实算重复');
 ok('去重只挡「一模一样」和「被包含」，不猜语义');
 const distinct = '在本机无头验证 pygame 游戏：先设 SDL_VIDEODRIVER=dummy 再 import。';
@@ -169,15 +169,15 @@ assert.ok(sAfter.messages[sAfter.messages.length - 1].role === 'tool', '最近�
 assert.strictEqual(buildMessages([...sEvents, sSum], { keepRounds: 8 }).dropped.length, 0, '折过一次就不该再有可折叠的历史');
 ok('摘要记锚点 → 压缩后当前这一轮还在，且不会重复折叠');
 
-// 旧写法「只取最后一个摘要之后」为什么是错的：摘要本身就在末尾
+// 旧写法只取最后一个摘要之后会切空：摘要本身就在末尾
 let badStart = 0;
 [...sEvents, sSum].forEach((ev, i) => {
   if (ev.type === 'summary') badStart = i + 1;
 });
 assert.strictEqual([...sEvents, sSum].length - badStart, 0);
-ok('旧写法按「最后一个摘要之后」切会切出 0 个事件——被吞掉的就是当前这一轮');
+ok('旧写法按「最后一个摘要之后」切会切出 0 个事件，被吞掉的就是当前这一轮');
 
-// 老会话的摘要没有锚点：宁可整段重新带上，也不能丢内容
+// 老会话的摘要没有锚点：整段重新带上，内容保留
 const sLegacy = buildMessages([...sEvents, { type: 'summary', content: '（老格式）' }], { keepRounds: 8 });
 assert.strictEqual(sLegacy.messages.length, sView.messages.length, '没有锚点的老摘要不能少给模型内容');
 ok('老格式摘要（没有锚点）不会丢历史');
@@ -197,7 +197,7 @@ assert.ok([...sNeed].every((id) => sGot.has(id)), '切点必须落在整组边�
 assert.strictEqual(sFixed.filter((m) => m.role === 'tool' && String(m.content).includes('会话中断')).length, 0, '整组边界上不该需要补占位');
 ok('单轮任务也能折叠：用户消息留着，切点落在整组边界、不需要补占位');
 
-assert.strictEqual(foldPoint(sOne, 0, { keepGroups: 19 }), null, '不够整组丢就不折，宁可只提示');
+assert.strictEqual(foldPoint(sOne, 0, { keepGroups: 19 }), null, '不够整组丢就不折，只提示');
 ok('整组不够丢时返回 null，不切出半截工具调用');
 
 // ── 7. 上下文估算要把 tools schema 算进去 ──────────────────────

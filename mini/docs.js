@@ -304,7 +304,7 @@ function pdfUnescape(s) {
   });
 }
 
-/** 从内容流里只抠 Tj / TJ / ' / " 真正显示出来的串，别把 Lang(zh-CN) 这类元数据当地址。 */
+/** 从内容流里只抠 Tj / TJ / ' / " 真正显示出来的串，Lang(zh-CN) 这类元数据按非显示串略过。 */
 function contentText(s) {
   const out = [];
   let pending = '';
@@ -418,7 +418,7 @@ export function pdfToText(buf) {
   return tidy(parts.join('\n'));
 }
 
-/** 抠出来的字看着像乱码就判为失败，别假装读到了。 */
+/** 抠出来的字看着像乱码就判为失败，不返回残缺文本。 */
 function looksGarbled(text) {
   const chars = [...text];
   if (!chars.length) return true;
@@ -461,7 +461,7 @@ function runPowerShell(script, timeout = 60000) {
 }
 
 /**
- * .doc 转出来的文本按 路径+大小+修改时间 缓存：分段翻页时不要每次都开一次 Word（一次要五秒多）。
+ * .doc 转出来的文本按 路径+大小+修改时间 缓存：分段翻页复用结果，Word 启动本身开销很大。
  */
 const WORD_CACHE = new Map();
 
@@ -543,7 +543,7 @@ async function viaSoffice(file, tmpDir) {
   if (!bin) {
     throw new Error(
       '这台机器上没有能转 .doc 的工具（Windows 用本机 Word，Linux/macOS 要 libreoffice）。' +
-        '装上 libreoffice（Debian/Ubuntu：apt install libreoffice-writer），或者把文件另存成 .docx——' +
+        '装上 libreoffice（Debian/Ubuntu：apt install libreoffice-writer），或者把文件另存成 .docx；' +
         'docx 是纯解析，不需要外部程序。'
     );
   }
@@ -617,7 +617,7 @@ export async function extractDocument(file, { tmpDir } = {}) {
     return { kind: 'doc', text: await docToText(file, dir) };
   }
   if (ext === '.pdf') {
-    // Identity-H/V 说明字体是 CID 编码（中文 PDF 十有八九），直接抠字节一定是乱码，别浪费那一步
+    // Identity-H/V 说明字体是 CID 编码（中文 PDF 十有八九），直接抠字节只会得到乱码，这一步跳过
     const cid = /\/Encoding\s*\/Identity-[HV]/.test(buf.toString('latin1'));
     const pure = cid ? '' : pdfToText(buf);
     if (pure && !looksGarbled(pure)) return { kind: 'pdf', text: pure };

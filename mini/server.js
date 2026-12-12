@@ -227,7 +227,7 @@ function history(a, limit) {
     if (ev.type === 'user' || rounds.length === 0) rounds.push([]);
     rounds[rounds.length - 1].push(ev);
   }
-  // 第一条用户消息之前的事件（换模型、改名）挂到第一轮里，别整轮丢掉
+  // 第一条用户消息之前的事件（换模型、改名）挂到第一轮里，整轮保留
   let lead = [];
   if (rounds.length && !rounds[0].some((ev) => ev.type === 'user')) lead = rounds.shift();
   if (lead.length) {
@@ -246,7 +246,7 @@ function history(a, limit) {
           const think = ev.reasoning ? clip(String(ev.reasoning), 4000) : '';
           const items = [];
           if (think) items.push({ kind: 'reasoning', text: think });
-          // 只有工具调用、没有正文的那一步，不留一个空气泡
+          // 只有工具调用、没有正文的那一步，生成空内容跳过气泡
           if (text) items.push({ kind: 'assistant', text });
           return items;
         }
@@ -362,7 +362,7 @@ async function pickWorkDir(raw) {
   return { ok: true, dir };
 }
 
-/** 文件夹选择器：只列子目录。选的是工作目录，不是看里面有什么文件。 */
+/** 文件夹选择器：只列子目录。选的是工作目录本身。 */
 async function listDirs(raw) {
   const dir = path.resolve(String(raw || '').trim() || cwd);
   const st = await fs.stat(dir).catch(() => null);
@@ -399,7 +399,7 @@ const RAW_MIME = {
   '.wav': 'audio/wav',
 };
 
-/** 文件列表：目录在前；条目太多就截断，别把面板卡死。 */
+/** 文件列表：目录在前；条目太多就截断，避免面板卡死。 */
 async function listFiles(root, rel) {
   const target = resolveInside(root, rel);
   if (!target) return { ok: false, error: '路径越界' };
@@ -582,7 +582,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       const a = await takeAgent(res, askedSession(url, body));
       if (!a) return;
-      // 缺省必须是否决：告警路径上「请求体缺字段」曾经等于默认批准高风险工具调用
+      // 缺省必须是否决：请求体缺字段时按批准处理，会放行高风险工具调用
       const r = a.answerApproval(String(body.id || ''), body.ok === true);
       if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
       return json(res, { ok: true, pending: a.pendingApprovals() });

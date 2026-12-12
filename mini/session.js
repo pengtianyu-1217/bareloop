@@ -28,6 +28,14 @@ export function newSessionId() {
   return new Date().toISOString().replace(/[:.]/g, '-');
 }
 
+/**
+ * 撞车时补的随机后缀。id 只到毫秒，同一个毫秒里建两个会话就会撞，
+ * 后缀只在这种时候加，正常 id 的形状不变（目录名、笔记本名都按那个形状解析）。
+ */
+function collisionSuffix() {
+  return Math.random().toString(36).slice(2, 6).padEnd(4, '0');
+}
+
 /** 会话 id 直接拼成文件名，所以只放行不会跳出 sessions 目录的字符。 */
 export function isSessionId(id) {
   const s = String(id || '');
@@ -98,18 +106,36 @@ export class SessionStore {
 
   /** workDir 是用户给这个会话指定的文件夹；不传就走默认的 workspace/日期/会话。 */
   async create({ model, cwd, workDir }) {
-    this.id = newSessionId();
-    this.meta = {
+    await fs.mkdir(this.dir, { recursive: true });
+    // 用 wx 抢位：同一个毫秒里建两个会话时，后到的拿 EEXIST 加后缀重试，
+    // 不再像以前那样直接把别人的会话文件覆盖掉（两个会话会从此共用一个 JSONL）。
+    const base = newSessionId();
+    const meta = {
       type: 'meta',
-      id: this.id,
+      id: base,
       title: '',
       model: model || '',
       cwd: cwd || '',
       workDir: workDir ? String(workDir) : '',
       createdAt: new Date().toISOString(),
     };
+    let id = '';
+    for (let attempt = 0; attempt < 8 && !id; attempt++) {
+      const candidate = attempt === 0 ? base : base + '-' + collisionSuffix();
+      try {
+        await fs.writeFile(path.join(this.dir, candidate + '.jsonl'), JSON.stringify({ ...meta, id: candidate }) + '\n', {
+          encoding: 'utf8',
+          flag: 'wx',
+        });
+        id = candidate;
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
+      }
+    }
+    if (!id) throw new Error('建会话失败：连续 8 次都撞到已存在的 id');
+    this.id = id;
+    this.meta = { ...meta, id };
     this.events = [];
-    await fs.writeFile(this.file, JSON.stringify(this.meta) + '\n', 'utf8');
     await fs.writeFile(this.currentFile, this.id, 'utf8');
   }
 
@@ -118,14 +144,14 @@ export class SessionStore {
     this.id = id;
     this.meta = meta;
     this.events = events;
-    // touchCurrent=false：多会话并发时每个 Agent 都写一遍 .mini/current，那它就变成
-    // 「最后一个动的人赢」。这个指针只决定下次启动恢复到哪个会话，不该被后台会话改。
+    // touchCurrent=false：多会话并发时每个 Agent 都写一遍 .mini/current，
+    // 它就变成「最后一个动的人赢」。这个指针只决定下次启动恢复到哪个会话，由前台会话写。
     if (touchCurrent) await fs.writeFile(this.currentFile, id, 'utf8');
   }
 
   /**
    * 只挪「下次启动恢复到哪个会话」这个指针，不重读文件。
-   * 界面切到某个会话时用它：会话内容已经在内存里，重新读一遍是白花。
+   * 界面切到某个会话时用它：会话内容已经在内存里，重新读一遍是多余的开销。
    */
   async markCurrent() {
     if (this.id) await fs.writeFile(this.currentFile, this.id, 'utf8');
@@ -259,8 +285,8 @@ export async function readSessionFile(miniDir, id) {
  * 把事件还原成接口能接受的消息：从最后一个摘要的锚点开始，保留最近 keepRounds 轮。
  * dropped 是这一轮被折叠掉的事件，压缩时拿它去生成新摘要。
  *
- * 锚点是摘要事件上记的 from（绝对下标），不是「最后一个摘要之后」：摘要本来就 append 在
- * 日志末尾，按 i+1 切会把压缩时保留下来的这一轮整个切空，模型这一步只拿到 system prompt。
+ * 锚点是摘要事件上记的 from（绝对下标）。摘要 append 在日志末尾，
+ * 按 i+1 切会把压缩时保留下来的这一轮整个切空，模型这一步只拿到 system prompt。
  */
 export function buildMessages(events, { keepRounds = 8 } = {}) {
   let summary = '';
@@ -273,7 +299,7 @@ export function buildMessages(events, { keepRounds = 8 } = {}) {
       from = Math.min(Math.max(0, ev.from), events.length);
       keepUser = Number.isInteger(ev.keepUser) ? ev.keepUser : -1;
     } else {
-      // 老摘要没记锚点：宁可整段重新带上，也不能把当前这一轮丢掉
+      // 老摘要没记锚点：整段重新带上，当前这一轮保留
       from = 0;
       keepUser = -1;
     }
@@ -317,16 +343,23 @@ export function buildMessages(events, { keepRounds = 8 } = {}) {
 /**
  * 单轮没有按轮可折叠的历史时找轮内切点：跳过开头的用户消息，
  * 整组整组（assistant + 它的工具结果）地丢掉前面的，保留最后 keepGroups 组。
- * 返回保留内容的起点下标；整组不够丢就返回 null，宁可不折叠也不切出半截工具调用。
+ * 返回保留内容的起点下标；整组不够丢时返回 null，避免切出半截工具调用。
  */
 export function foldPoint(events, start, { keepGroups = 4, minGroups = 2 } = {}) {
-  let i = start;
-  while (i < events.length && events[i].type !== 'assistant') i++;
   const groups = [];
-  while (i < events.length && events[i].type === 'assistant') {
-    groups.push(i);
+  let i = start;
+  while (i < events.length) {
+    const ev = events[i];
+    if (ev.type === 'assistant') {
+      groups.push(i);
+      i++;
+      while (i < events.length && events[i].type === 'tool') i++;
+      continue;
+    }
+    // usage / summary / rename / model / goal_done 不进上下文，跳过继续往后集；
+    // 以前碰到它们就停，而压缩本身正是往两组之间插 usage + summary，
+    // 于是折过一次之后再折就永远返回 null——单轮长任务的后半程等于没有压缩。
     i++;
-    while (i < events.length && events[i].type === 'tool') i++;
   }
   if (groups.length - keepGroups < minGroups) return null;
   return groups[groups.length - keepGroups];

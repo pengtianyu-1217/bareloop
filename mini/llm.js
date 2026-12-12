@@ -1,6 +1,6 @@
 /**
  * OpenAI 兼容接口的流式客户端：产出思考增量、正文增量，以及完整的 assistant 消息。
- * 网络抖一下、网关偶发 5xx 时自己退避重试几次，别让一轮对话白跑。
+ * 网络抖动、网关偶发 5xx 时退避重试，单次失败不终止整轮。
  */
 const RETRY_DELAYS = [800, 2000, 4000]; // 第 1/2/3 次重试前等多久（毫秒）
 const RETRY_STATUS = new Set([408, 409, 425, 426, 429, 500, 502, 503, 504]);
@@ -30,7 +30,7 @@ function abortError() {
   return err;
 }
 
-/** 等一会儿再重试；用户中断就立刻抛出来，不要拖到等完。 */
+/** 等一会儿再重试；用户中断时立刻抛出，不等满这段时间。 */
 function pause(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(abortError());
@@ -47,8 +47,8 @@ function pause(ms, signal) {
 }
 
 /**
- * 发请求。只在这一步重试：还没开始收流式内容，重试不会重复半截正文。
- * 收流中途断了就不在这里重试——那会把这轮已经吐出去的内容再吐一遍。
+ * 发请求，只在这一步重试：还没开始收流式内容，重试不会重复半截正文。
+ * 收流中途断掉不重试，否则已经吐出去的内容会再吐一遍。
  */
 async function request({ config, body, signal, onRetry }) {
   for (let attempt = 0; ; attempt++) {
@@ -92,7 +92,7 @@ export async function streamChat({ config, messages, tools, signal, onDelta, onR
   try {
     res = await request({ config, body, signal, onRetry });
   } catch (err) {
-    // 有的兼容网关不认 stream_options 直接 400；去掉再试一次，别让整轮跑不起来
+    // 有的兼容网关不认 stream_options 直接返回 400；去掉参数再试一次
     if (!/stream_options/i.test(String(err?.message || ''))) throw err;
     delete body.stream_options;
     res = await request({ config, body, signal, onRetry });

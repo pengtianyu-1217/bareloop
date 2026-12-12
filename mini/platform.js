@@ -1,7 +1,7 @@
 /**
  * 平台差异全收在这一个文件里：怎么起 shell、怎么杀进程、文件系统要不要区分大小写、
- * 子进程环境。别的模块不要再自己判断 process.platform，否则 Windows 上改一次、
- * Linux 上漏一处，这种漏法只有换机器那天才发现。
+ * 子进程环境。平台判断集中在这里；分散之后 Windows 上改一次、Linux 上漏一处，
+ * 要等换机器才暴露。
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -57,14 +57,20 @@ export function shellSpawn(command) {
   return { file: POSIX_SHELL, args: ['-c', command] };
 }
 
-/** 后台任务要不要单独起一个进程组：POSIX 上要，不然杀掉壳杀不掉它拉起来的一串。 */
+/**
+ * 起子进程要不要单独立一个进程组：POSIX 上要。
+ * 不立的话孩子和 node 同组，killTree 的负号杀整组会抛 ESRCH，回落到只杀壳本身，
+ * 孙进程留着输出管道不撒手——'close' 永远不来，连超时都收不了尾。
+ * 前台 shell 和后台任务都用它。
+ */
 export const DETACH_JOB = !IS_WIN;
 
 /**
  * 杀掉进程连同它拉起来的子进程。
- * Windows 用 taskkill /T；POSIX 后台任务是 detached 起的（自己是组长），负号杀整组。
+ * Windows 用 taskkill /T；POSIX 子进程是 detached 起的（自己是组长），负号杀整组。
+ * force 只在 POSIX 上有区别：SIGTERM 不理会的老赖补一刀 SIGKILL。
  */
-export function killTree(pid) {
+export function killTree(pid, { force = false } = {}) {
   const n = Number(pid);
   if (!n) return;
   if (IS_WIN) {
@@ -76,11 +82,12 @@ export function killTree(pid) {
     }
     return;
   }
+  const sig = force ? 'SIGKILL' : 'SIGTERM';
   try {
-    process.kill(-n, 'SIGTERM');
+    process.kill(-n, sig);
   } catch {
     try {
-      process.kill(n, 'SIGTERM');
+      process.kill(n, sig);
     } catch {
       /* 已经退出 */
     }

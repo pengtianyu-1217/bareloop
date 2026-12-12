@@ -566,6 +566,7 @@
     <section class="set-sec" data-tab="run">
       <div class="cfg-grid">
         <label class="cfg-row"><span>单轮步数上限</span><input id="set-max-steps" type="number" min="1" max="500" inputmode="numeric"></label>
+        <label class="cfg-row"><span>墙钟预算（分钟）</span><input id="set-max-wall" type="number" min="1" max="240" inputmode="numeric"></label>
         <label class="cfg-row"><span>压缩线（token）</span><input id="set-compact" type="number" min="4000" max="1000000" step="1000" inputmode="numeric"></label>
         <label class="cfg-row"><span>压缩后保留轮数</span><input id="set-keep" type="number" min="1" max="50" inputmode="numeric"></label>
         <label class="cfg-row"><span>只读几步后催落盘</span><input id="set-nudge" type="number" min="1" max="100" inputmode="numeric"></label>
@@ -1936,6 +1937,7 @@
   var SET_FIELDS = [
     ['set-approval-timeout', 'approvalTimeout'],
     ['set-max-steps', 'maxSteps'],
+    ['set-max-wall', 'maxWallMin'],
     ['set-compact', 'compactTokens'],
     ['set-keep', 'keepRounds'],
     ['set-nudge', 'nudgeAfterReadonly'],

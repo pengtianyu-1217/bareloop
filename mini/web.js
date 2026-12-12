@@ -2,17 +2,17 @@
  * 联网搜索：走 Bing 的 RSS 输出（format=rss）为主，HTML 结果页兜底。
  * 只做搜索，不抓正文；返回结构化条目，上下文里放多少由 tools.js 决定。
  *
- * 几条实测结论决定了这里的写法：
- * - RSS 比 HTML 稳得多：4KB 对 108KB，p50 122ms、p90 215ms，且不依赖 class="b_algo" 这种版式特征。
- * - Bing 会随机返回 200 + 空 body（低频约 3%，突发并发时更常见），必须当瞬时错误重试，
- *   不能当成"版式变了"。
- * - 并发到 3 个是稳的，6 个差不多一半被吞，所以闸门卡在 3。
- * - first=1 和 first=11 返回同一批结果，翻页没用；广度靠多个查询并发，不靠翻页。
+ * 这里的写法由几个约束决定：
+ * - RSS 比 HTML 稳：体积小、响应快，也不依赖 class="b_algo" 这种版式特征。
+ * - Bing 会随机返回 200 + 空 body，突发并发时更常见；这种响应按瞬时错误重试，
+ *   不当成版式变化。
+ * - 并发 3 个稳定，再高就会被吞，闸门卡在 3。
+ * - first=1 和 first=11 返回同一批结果，翻页没有用；广度靠多个查询并发。
  */
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const HOSTS = ['https://cn.bing.com', 'https://www.bing.com'];
-const TIMEOUT_MS = 3000; // 3 秒拿不到的，基本也拿不到，别把时间耗在等
+const TIMEOUT_MS = 3000; // 3 秒拿不到的，基本也拿不到，不值得继续等
 const DEADLINE_MS = 8000; // 一次搜索的总预算，含重试和排队
 const MAX_ATTEMPTS = 4;
 const MAX_CONCURRENT = 3;
@@ -153,7 +153,8 @@ function htmlToText(html) {
 
 /**
  * 取一个已知网址的正文。编码按 content-type / meta 判断（GBK 页面也不会变乱码），
- * HTML 转成纯文本，最多返回 max 个字符。抓网页走这里，别用 PowerShell 的 Invoke-WebRequest。
+ * HTML 转成纯文本，最多返回 max 个字符。抓网页走这里：它按 content-type 和 meta 判断编码，
+ * Invoke-WebRequest 在 PowerShell 5.1 里会把中文解成乱码。
  */
 export async function fetchPage(url, { signal, max = 6000 } = {}) {
   const res = await request(url, {

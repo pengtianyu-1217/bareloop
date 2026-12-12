@@ -23,10 +23,11 @@ export const DEFAULTS = {
   approvalTimeout: 600, // 秒：等「允许」等这么久就当拒绝
   // 运行参数
   maxSteps: 50, // 单轮步数上限
+  maxWallMin: 15, // 单轮墙钟预算（分钟）：到点不再探索，进入收尾轮
   compactTokens: 40000, // 上下文超过这个值压缩一次
   keepRounds: 8, // 压缩后保留最近几轮原文
   nudgeAfterReadonly: 8, // 连续只读几步后要求先落盘
-  checkpointSteps: 12, // 连续几步没有产物就要求先给判断（上限 + 退路），而不是继续收集
+  checkpointSteps: 12, // 连续几步没有产物就要求先给判断（上限 + 退路）
   repeatLimit: 3, // 同一个动作原样重复几次就认定它不会带来新信息
   filterOff: false, // 关掉工具结果的模型层过滤
   filterMinTokens: 2500, // 超过多少 token 才走模型层过滤
@@ -38,9 +39,10 @@ export const DEFAULTS = {
   visionModel: '', // 空 = 沿用 .mini/vision 或内置默认
 };
 
-/** 数值项的取值范围：界面能填，但别让人把上下文压到 1 token。 */
+/** 数值项的取值范围：界面能填，上下限留出可用空间。 */
 const RULES = {
   maxSteps: { min: 1, max: 500 },
+  maxWallMin: { min: 1, max: 240 },
   compactTokens: { min: 4000, max: 1000000 },
   keepRounds: { min: 1, max: 50 },
   nudgeAfterReadonly: { min: 1, max: 100 },
@@ -54,6 +56,7 @@ const RULES = {
 /** 数值项对应的环境变量。approvalTimeout 环境变量是毫秒，文件里是秒。 */
 const ENV = {
   maxSteps: 'MINI_MAX_STEPS',
+  maxWallMin: 'MINI_MAX_WALL_MIN',
   compactTokens: 'MINI_COMPACT_TOKENS',
   keepRounds: 'MINI_KEEP_ROUNDS',
   nudgeAfterReadonly: 'MINI_NUDGE_AFTER_READONLY',
@@ -81,7 +84,7 @@ function clampNumber(key, raw) {
   return int;
 }
 
-/** 只把认识的键收进来，值不合法的直接丢掉，不整份作废。 */
+/** 只收认识的键；不合法的值丢掉，其余照常保存。 */
 function sanitize(input, base) {
   const out = { ...base };
   if (!input || typeof input !== 'object') return out;
@@ -119,7 +122,7 @@ export function saveSettings(miniDir, patch) {
   const dir = miniDir || path.join(process.cwd(), '.mini');
   const before = readSettings(dir);
   const after = sanitize(patch, before);
-  // 传了却不合法的数值要明确报出来，别静默丢掉让人以为存上了
+  // 不合法的数值明确报错，避免界面显示已保存而实际没写进去
   for (const key of Object.keys(RULES)) {
     if (patch && key in patch && patch[key] !== '' && clampNumber(key, patch[key]) == null) {
       const r = RULES[key];

@@ -6,7 +6,57 @@
 
 跑在本机终端里的 mini agent 内核，约 4.3 千行 Node（ESM），加 1.5 千行单文件网页界面。模型侧要求 OpenAI 兼容的 `/chat/completions` 接口，需要支持 `tools` 调用和流式返回。
 
-三个实现上的决定：
+## 三步装上
+
+1. **Node 18.17 以上**（内核用了 `AbortSignal.any`）。没有的话：`winget install OpenJS.NodeJS.LTS`
+2. **一条命令装**：源码、依赖、启动器 `bareloop.exe` 都装好，并写进用户 PATH。
+
+```powershell
+irm https://raw.githubusercontent.com/pengtianyu-1217/bareloop/main/install.ps1 | iex
+```
+
+默认装在 `%LOCALAPPDATA%\bareloop`；再跑一次就是更新——代码覆盖，`.mini/`、`workspace/`、`notebook/`、`memory/` 不动。可选参数：`-Dir <目录>`、`-NoPath`、`-Local`（用当前目录的源码装）。
+
+3. **配模型**（下一节），然后 `bareloop`。
+
+不想跑脚本，手动也是三行：
+
+```bash
+git clone https://github.com/pengtianyu-1217/bareloop
+cd bareloop
+npm install
+```
+
+## 配模型
+
+仓库里没有任何密钥，这一步躲不开。三种方式，优先级从高到低：
+
+**a. 环境变量**
+```powershell
+$env:MINI_BASE_URL='https://api.example.com/v1'
+$env:MINI_API_KEY='你的密钥'
+$env:MINI_MODEL='支持工具调用的模型名'
+```
+
+**b. 网页界面里填**：`bareloop web` → 设置面板「模型服务」，存到 `.mini/provider.json`（权限 600）。改模型时可以留空密钥，沿用上次的。
+
+**c. 读本机 MiniMax 配置**：`~/.minimax/config.yaml` 里 `custom_provider` 下由 `MINI_PROVIDER` 指定的一段（默认 `commandcode`），路径可用 `MINI_CONFIG` 改。
+
+模型服务要兼容 OpenAI 的 `/chat/completions`，并且支持 `tools` 调用和流式返回；不支持的话第一轮就停住。
+
+## 启动
+
+```bash
+bareloop                 # 终端 REPL
+bareloop web             # 网页界面 http://127.0.0.1:8787，起来后自动开浏览器
+bareloop --dir D:\项目    # 指定工作目录
+```
+
+`workspace/`、`notebook/`、`memory/`、`.mini/` 都生成在**生效的工作目录**里：双击 exe 时是安装目录，命令行调用时是你所在的目录，给了 `--dir` 就以它为准。终端里 `/set` 改运行参数、`/sessions` 切会话、`/history` 看回放，`Ctrl+C` 只中断当前这一轮。
+
+启动器只负责找 node 和转发，改内核代码不用重新编译它；没装成 exe 时（缺 `csc.exe`）等价命令是 `node mini/index.js` 和 `node mini/server.js`。
+
+## 实现上的取舍
 
 **前缀缓存**。system prompt 是 KV 缓存前缀的第一条消息，改动会让整段缓存失效。运行期的提醒追加在 messages 末尾，下一步自然消失，不写进会话文件。轮内的历史工具输出也不回收：改写历史会让那之后的前缀全部失效，实测一次白付 25,289 token。系统提示里只剩两个还会变的项：记忆索引（写记忆那一轮的下一步整段重建一次，代价就是当时的整个上下文，两次实测 12,689 和 6,706 token 全价）和会话跨天；笔记本「有没有内容」在会话开头算一次就冻结，写多少条笔记都不动前缀。
 
@@ -38,46 +88,13 @@
 
 ---
 
-## 环境要求
+## 平台与编码细节
 
-- Node.js 18 或更高（用到全局 `fetch`）
 - 平台：Windows、Linux、macOS 跑同一份代码，差异全收在 `mini/platform.js`
   - Windows：`shell` 走 PowerShell 5.1，多条命令用 `;` 串联，不要用 `&&`；输出编码由命令前缀钉成 UTF-8
   - Linux / macOS：`shell` 走 `$SHELL`（找不到就 `/bin/bash`，再不行 `/bin/sh`），`;` 和 `&&` 都能用；没设 `LANG` 时子进程按 `C.UTF-8` 起
   - 可选外部程序：`.doc` 转换 Windows 用本机 Word、Linux/macOS 用 libreoffice（`soffice`）；大图缩图 Windows 用 System.Drawing、其他平台用 ImageMagick（`magick` / `convert`）。缺了不影响主流程：`.doc` 会直接说清缺什么，大图原样发出去
 - 文本编码：读文件、读子进程输出、读网页都先试 UTF-8，出现替换符再按 GB18030 解；UTF-8 BOM 读时摘掉、写回时补上；`edit_file` 的换行跟着文件原有的 CRLF / LF 走
-- 模型服务需要支持 `tools` 调用和流式
-
-```bash
-npm install
-```
-
-## 快速开始
-
-### 1. 配模型
-
-三种方式，优先级从高到低：
-
-**a. 环境变量**
-```bash
-MINI_BASE_URL=https://api.example.com/v1
-MINI_API_KEY=你的密钥
-MINI_MODEL=某个支持工具调用的模型
-```
-
-**b. 网页界面里填**，存到 `.mini/provider.json`（权限 600）。改模型时可以留空密钥，沿用上次的。
-
-**c. 读本机 MiniMax 配置**：取 `~/.minimax/config.yaml` 中 `custom_provider` 下由 `MINI_PROVIDER` 指定的一段（默认 `commandcode`）。配置路径可用 `MINI_CONFIG` 修改。
-
-### 2. 启动
-
-```bash
-npm run web     # 网页界面，默认 http://127.0.0.1:8787
-npm start       # 终端 REPL
-```
-
-网页界面是单文件 `mini/ui.html`，通过 SSE 接收事件流，没有前端构建步骤。
-
 ## 目录结构
 
 ```

@@ -21,7 +21,7 @@
     }
   }
 }catch(e){}</script>
-<title>mini agent</title>
+<title>bareloop</title>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600&family=Noto+Serif+SC:wght@400;600&display=swap" rel="stylesheet">
 <style>
   *, *::before, *::after { box-sizing: border-box; }
@@ -451,7 +451,7 @@
 
 <header class="topbar">
   <div class="brand">
-    <div class="eyebrow">mini agent</div>
+    <div class="eyebrow">bareloop</div>
     <h1 id="title" class="title-edit" title="点击改会话名">新会话</h1>
     <input id="title-input" class="title-input" type="text" maxlength="80" spellcheck="false" hidden>
     <div class="meta">
@@ -633,7 +633,7 @@
     var opt = { method: body ? 'POST' : 'GET', headers: {} };
     if (body) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
     return fetch(withToken(p), opt).then(function (r) {
-      // 后端被改过但进程还是旧的，新接口只会回纯文本 404；提示要说到点子上
+      // A newer backend may serve new endpoints while an old process is still running; those return a plain-text 404.
       return r.text().then(function (text) {
         var data = null;
         try { data = JSON.parse(text); } catch (e) { data = null; }
@@ -661,7 +661,7 @@
   var panel = $('panel'), scrim = $('scrim'), sessionList = $('session-list');
   var sessionSearch = $('session-search'), sessionCount = $('session-count');
   var statsEl = $('stats'), approveEl = $('approve');
-  // 设置 / 文件 / 选目录三个侧栏：同一时刻只开一个，共用一个遮罩
+  // Settings, files and the directory picker share one overlay and open one at a time.
   var setPanel = $('set'), pickPanel = $('pick');
   var filesNote = $('files-note');
   var filesList = $('files-list'), filesPathEl = $('files-path'), filesView = $('files-view'), filesDl = $('files-dl');
@@ -670,8 +670,8 @@
   var setPaths = $('set-paths'), setHint = $('set-hint'), setEnvNote = $('set-env-note');
   var settingsNow = null;
   var appearance = { theme: 'light', accent: 'orange' };
-  // 外观是「点了就存」的：用它记住请求发出之后人有没有再动过外观，
-  // 免得异步回来的旧值把手动选的顶回去（声明放在这里，applyAppearance 里就要用）
+  // Appearance saves on click. Track whether the user changed it after the request
+  // so a stale response cannot overwrite the manual choice.
   var lookTouched = 0;
   var approvalMode = 'confirm';
   var pendingApproval = null;
@@ -684,7 +684,7 @@
   var frame = 0;
   var frameThink = 0;
 
-  // 会话和模型的状态：面板列表、当前 id / 标题 / 模型，以及面板里正在进行的确认和改名
+  // Session and model state: panel list, current id/title/model, and pending approval or rename.
   var currentId = '';
   var currentTitle = '';
   var currentModel = '';
@@ -740,7 +740,7 @@
   function node(tag, cls) { var n = document.createElement(tag); if (cls) n.className = cls; return n; }
 
   // ── 一轮的骨架 ────────────────────────────────────────────
-  // 一轮 = 提问 + 过程（思考/工具/中间回复，展示完折叠）+ 结果（最终回答，始终可见）
+  // One round = prompt + process (reasoning, tools, intermediate replies) + result.
   function beginRound() {
     if (curRound) collapseRound();
     var box = node('div', 'round');
@@ -775,7 +775,7 @@
   function procTarget() { return curRound ? curRound.body : log; }
   function afterTarget() { return curRound ? curRound.after : log; }
 
-  // 收起来：过程只剩一行摘要，回答留在折叠区外面
+  // Collapsed: the process becomes a one-line summary; the answer stays outside.
   function collapseRound() {
     var r = curRound;
     if (!r) return;
@@ -796,7 +796,7 @@
     toBottom();
   }
 
-  // 没有「完成」的那轮，最后一条回复就是结果：抬到折叠区外面，别跟着被收起来
+  // A round without a finish event: the last reply is the result and stays outside the collapsed region.
   function liftLastAssistant() {
     if (!curRound) return;
     var last = curRound.body.lastElementChild;
@@ -941,7 +941,7 @@
     toBottom();
   }
 
-  // outer=true 的提示属于这一轮的结果，折叠过程时留在外面
+  // outer=true notices belong to the round result and stay outside the collapsed region.
   function addNotice(text, bad, outer) {
     var n = node('div', 'notice' + (bad ? ' bad' : ''));
     n.textContent = text;
@@ -1103,7 +1103,7 @@
       currentTitle = s.session.title || '';
       if (titleInput.hidden) titleEl.textContent = currentTitle || '新会话';
       titleEl.title = '点击改会话名';
-      document.title = (currentTitle || '新会话') + ' · mini agent';
+      document.title = (currentTitle || '新会话') + ' · bareloop';
     }
     if (s.model) {
       currentModel = s.model;
@@ -1131,7 +1131,7 @@
     curThink = null;
     lastTool = null;
     if (!rounds || !rounds.length) return;
-    // 历史轮一律默认折叠：过程收起来，回答留在外面
+    // History rounds start collapsed: process hidden, answer visible.
     rounds.forEach(function (round) {
       beginRound();
       var hasDone = false;
@@ -1289,7 +1289,7 @@
     }
   }
 
-  // 断线要能自己回来；回来后补一次历史，断线期间的事件不再丢
+  // Reconnect automatically and reload history once; events missed while offline are not lost.
   var es = null, tries = 0, retryTimer = null, openedOnce = false;
 
   function refresh() {
@@ -1399,7 +1399,7 @@
     files.reduce(function (p, f) { return p.then(function () { return upload(f); }); }, Promise.resolve());
   }
 
-  // 粘贴截图：剪贴板里有图就上传，纯文字粘贴照旧
+  // Paste: upload an image from the clipboard; plain text pastes as usual.
   function pasteName(type) {
     var d = new Date();
     var ext = String(type || 'image/png').split('/')[1] || 'png';
@@ -1415,7 +1415,7 @@
       if (it.kind !== 'file' || !/^image\//.test(it.type)) return;
       var f = it.getAsFile();
       if (!f) return;
-      // 剪贴板里的图没有像样的文件名，起一个
+      // Clipboard images have no useful file name; generate one.
       files.push(new File([f], pasteName(f.type), { type: f.type || 'image/png' }));
     });
     if (!files.length) return;
@@ -1438,7 +1438,7 @@
   window.addEventListener('dragover', function (e) {
     if (!hasFiles(e)) return;
     e.preventDefault();
-    // 经过子元素时 dragenter/dragleave 可能对不上，这里兜一手，别让高亮卡住
+    // dragenter/dragleave can mismatch across children; reset the highlight defensively.
     if (!document.body.classList.contains('dropping')) document.body.classList.add('dropping');
   });
   window.addEventListener('dragleave', function () {
@@ -1495,7 +1495,7 @@
     });
   }
 
-  // 分组折叠状态按目录记住，换个浏览器还在
+  // Group collapse state is remembered per directory and survives browser restarts.
   var collapsedGroups = {};
   try { collapsedGroups = JSON.parse(localStorage.getItem('mini-groups') || '{}') || {}; } catch (e) { collapsedGroups = {}; }
   function saveCollapsed() {
@@ -1542,12 +1542,12 @@
       }
       map[k].items.push(s);
     });
-    // 指定了目录的排在前面，默认存储垫底
+    // Sessions with a custom directory come first; default storage comes last.
     order.sort(function (a, b) { return a.dir === b.dir ? 0 : a.dir ? -1 : 1; });
 
     order.forEach(function (g) {
       var box = node('div', 'pgroup' + (collapsedGroups[g.key] ? ' collapsed' : ''));
-      // 组头用 div：里面还要放一个「+」，button 里嵌套 button 点不准
+      // Use div for the group header because it contains a "+" control; nested buttons are unreliable.
       var head = node('div', 'pgroup-head');
       head.setAttribute('role', 'button');
       head.tabIndex = 0;
@@ -1712,7 +1712,7 @@
     sessionSearch.value = '';
     showPanel(panel);
     loadSessions();
-    // 侧栏下半部分跟着当前会话走，打开就能看到它的产物
+    // The lower sidebar follows the current session's artifacts.
     openFiles(currentId || '');
   }
   function closePanel() {
@@ -1769,7 +1769,7 @@
     });
   }
 
-  // 菜单贴着模型胶囊下面展开，换行宽度和窄屏都适用
+  // The menu opens below the model pill and adapts to wrapping and narrow screens.
   function placeMenu() {
     var r = modelBtn.getBoundingClientRect();
     var w = Math.min(340, window.innerWidth - 32);
@@ -1809,7 +1809,7 @@
   var cfgIn = $('cfg-in'), cfgCached = $('cfg-cached'), cfgOut = $('cfg-out');
   var cfgApproval = $('cfg-approval');
 
-  // 主色预设：浅色用深一点、深色用亮一点，同一个名字两种主题都好看
+  // Accent presets provide a darker light-theme value and a brighter dark-theme value.
   var ACCENTS = {
     orange: { light: '#eb6c36', dark: '#ff8f63' },
     blue: { light: '#2e6fd8', dark: '#8fb6f5' },
@@ -1884,8 +1884,7 @@
     if (/^#[0-9a-f]{6}$/i.test(v)) applyAppearance(appearance.theme, v.toLowerCase());
   });
 
-  // 外观改完就存：颜色这种东西点了立刻变样，不该再要求人去点「保存」。
-  // 存失败就退回上一次存住的样子，并说明原因，别让人以为存上了。
+  // Appearance saves on change; a failed save restores the previous values and reports the reason.
   var lookTimer = null, savedLook = null;
   function queueLookSave() {
     if (lookTimer) clearTimeout(lookTimer);
@@ -1913,7 +1912,7 @@
     });
   }
 
-  // 分页签：一屏一节，不用一路滚
+  // Tabs: one section per screen.
   var setTabsBox = $('set-tabs');
   var setBodyBox = $('set-body');
   var lastSetTab = 'look';
@@ -1933,7 +1932,7 @@
     showSetTab(b.getAttribute('data-tab'));
   });
 
-  // 数字项：界面留空就不提交，服务端保留原值
+  // Numeric fields left empty are not submitted; the server keeps the previous value.
   var SET_FIELDS = [
     ['set-approval-timeout', 'approvalTimeout'],
     ['set-max-steps', 'maxSteps'],
@@ -1970,7 +1969,7 @@
     $('set-vision').value = s.visionModel || '';
     $('set-vision').placeholder = (settingsNow.vision && settingsNow.vision.effective) || '';
 
-    // 被环境变量钉住的项要说出来，否则界面改了没反应会以为坏了
+    // Report values pinned by environment variables so a UI change with no effect is explained.
     var pinned = [];
     var sources = settingsNow.sources || {};
     Object.keys(sources).forEach(function (k) { if (sources[k] === 'env') pinned.push(k); });
@@ -2003,7 +2002,7 @@
     return api('/api/settings').then(function (r) {
       if (!r.ok) { addNotice('读不到设置：' + ((r.data && r.data.error) || '未知原因'), true); return; }
       var s = r.data.settings || {};
-      // 请求期间手动改过外观：以手动选的为准，别用回来的旧值覆盖
+      // Appearance changed manually during the request: keep the manual choice.
       if (lookTouched === touched) {
         applyAppearance(s.theme || appearance.theme, s.accent || appearance.accent, true);
         savedLook = { theme: appearance.theme, accent: appearance.accent };
@@ -2056,8 +2055,8 @@
   $('settings-btn').addEventListener('click', openSettings);
   $('set-close').addEventListener('click', closeSettings);
 
-  // 一个「保存」管全部：模型服务 → 单价 → 运行参数，只提交改过的，按顺序发。
-  // 外观和审批档位是点了就存，不看这个按钮。
+  // One Save button covers provider, pricing and runtime settings; only changed values
+  // are submitted in order. Appearance and approval save on change.
   var providerState = { baseURL: '', model: '' };
   var pricingState = { in: '', cached: '', out: '' };
 
@@ -2097,7 +2096,7 @@
       return api('/api/settings', currentSettings()).then(function (r) {
         if (!r.ok) throw new Error(((r.data && r.data.error) || '未知原因'));
         var s = r.data.settings || {};
-        // 保存的路上又点了外观：以刚点的为准
+        // Appearance was clicked again during the save; the latest click wins.
         if (lookTouched === touched) {
           savedLook = { theme: s.theme || appearance.theme, accent: s.accent || appearance.accent };
           applyAppearance(savedLook.theme, savedLook.accent, true);
@@ -2160,7 +2159,7 @@
     titleEl.hidden = true;
     titleInput.hidden = false;
     titleEditAt = Date.now();
-    // 等这一下点击的焦点处理结束再抓焦点，否则立刻会被 blur 掉
+    // Capture focus after the click's own focus handling completes; otherwise it is blurred immediately.
     setTimeout(function () { titleInput.focus(); titleInput.select(); }, 0);
   }
   function endTitleEdit(commit) {
@@ -2189,7 +2188,7 @@
   var filesSession = '';
   var filesRel = '';
 
-  // 文件区现在是侧栏的下半部分，切会话不再换面板
+  // The file browser is the lower half of the sidebar and does not switch panels with sessions.
   function openFiles(id) {
     filesSession = id || currentId || '';
     filesRel = '';
@@ -2361,7 +2360,7 @@
 
   // ── 选工作目录 ────────────────────────────────────────────
   var pickPath = '', pickHome = '', pickCwdDir = '';
-  // 拼子目录用哪个分隔符：由 /api/browse 回给界面，别自己假设（Linux 上是 /）
+  // Separator comes from /api/browse; do not assume it.
   var pickSep = '/';
   function sepOf(p) { return String(p).lastIndexOf('\\') >= 0 ? '\\' : '/'; }
 
@@ -2451,7 +2450,7 @@
   $('pick-use').addEventListener('click', function () { if (pickPath) createSession(pickPath); });
 
   // ── 新建 ──────────────────────────────────────────────────
-  // keepPanel=true 是组头上那个「+」：建完留在侧栏里，好接着看新会话的目录
+  // keepPanel=true is the "+" in a group header: stay in the sidebar after creating the session.
   function createSession(workDir, keepPanel) {
     api('/api/new', { workDir: workDir || '' }).then(function (r) {
       if (!r.ok) { addNotice('新建失败：' + ((r.data && r.data.error) || '未知原因'), true); return; }
@@ -2471,19 +2470,19 @@
 
   $('sessions-btn').addEventListener('click', openPanel);
   $('panel-close').addEventListener('click', closePanel);
-  // 新建默认走默认存储，不再每次都先弹目录树；要挑目录有单独的入口
+  // New sessions use the default storage; choosing a directory has a separate entry point.
   $('panel-new').addEventListener('click', function () { createSession(''); });
   $('panel-pick').addEventListener('click', openPick);
   scrim.addEventListener('click', hidePanels);
 
   // ── 启动 ──────────────────────────────────────────────────
-  // 先按 localStorage 上过色了（首屏脚本），这里拿服务端的设置覆盖一次：
-  // 换浏览器打开时外观跟上一次保存的一致。
+  // The first-paint script applies localStorage colors; replace them with server settings
+  // so every browser matches the saved appearance.
   loadSettings();
   api('/api/state').then(function (r) { if (r.ok) applyState(r.data); });
   loadHistory();
   autosize();
-  // 字体晚到会让第一次量出来的高度是 0，等字体就绪再量一次
+  // Wait for fonts before measuring; otherwise the first measured height is zero.
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(autosize).catch(function () {});
   window.addEventListener('resize', function () {
     autosize();

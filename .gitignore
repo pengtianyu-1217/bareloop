@@ -17,3 +17,6 @@ eval/
 # 临时脚本与日志
 tmp-*
 *.log
+
+# 本地 agent 配置
+.commandcode/

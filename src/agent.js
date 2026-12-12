@@ -1,133 +1,51 @@
-import os from 'node:os';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { streamChat } from './llm.js';
+import {
+  streamChat,
+  SessionStore,
+  buildMessages,
+  foldPoint,
+  repair,
+  estimateText,
+  estimateTokens,
+  compress,
+  compressNote,
+  extract,
+  readIndex,
+  appendEntries,
+} from './model.js';
 import { toolDefinitions, createTools, jobSummary } from './tools.js';
-import { SessionStore, buildMessages, foldPoint, repair, estimateTokens, estimateText } from './session.js';
-import { compress, compressNote, extract } from './filter.js';
-import { readIndex, appendEntries } from './memory.js';
-import { saveModel, modelInfo, readPricing, readApproval, saveApproval } from './config.js';
+import {
+  saveModel,
+  readApproval,
+  saveApproval,
+  limits,
+  modelInfo,
+  readPricing,
+  IS_WIN,
+  SHELL_LABEL,
+} from './config.js';
 import { dayString, sessionStamp, exists } from './util.js';
-import { IS_WIN, SHELL_LABEL } from './platform.js';
-import { limits } from './settings.js';
 
-// 步数上限、压缩线、保留轮数、过滤阈值这些界面能改的项，都由 settings.js 每轮现读。
-// 写进模块常量就要重启进程才生效。
-const TOOL_OUTPUT_LIMIT = 12000; // 工具输出超过这么多字符就落盘，上下文只留路径和开头（与 read_file / read_doc 单次上限对齐）
-// 只读工具之间没有依赖，同一个回合里可以并行执行
-const READONLY_TOOLS = new Set(['read_file', 'read_doc', 'read_image', 'grep', 'glob', 'web_search', 'source_read', 'fetch_url', 'notebook_list', 'notebook_read', 'memory_read']);
-// 每个工具进上下文的字数硬顶。搜索结果的合理长度远小于 12000 的总阈值
-const TOOL_BUDGET = { web_search: 1200, source_read: 5000, fetch_url: 6500, grep: 9000, glob: 4000, job: 4000 };
-// 这两个工具的结果就是模型要的内容，入口层原样放行。削掉之后模型只能再读一遍，
-// 多出来的那一步会把后面所有上下文重发一次，代价高于省下的 token。
-const PASSTHROUGH_TOOLS = new Set(['read_file', 'read_doc']);
-// 写文件的正文会在之后每一步按缓存价重发，按 token 计费。
-// 把这些正文折成一行占位能省下不少 token，但折掉的是模型自己刚说的话，
-// 历史里会留下「正文可以省略」的样本，模型照着学，下一次就把正文写成占位文件。
-// 返工一次的代价高于省下的 token。
-// 入口过滤：工程层先削，压不动的大结果再让模型抽一次事实。一轮有次数上限，免得过滤本身变成开销。
-// 「需要确认」档位下要停下来问的工具：会改磁盘或者跑命令的，读的一律不问
-const RISKY_TOOLS = new Set(['shell', 'write_file', 'edit_file', 'notebook_write', 'notebook_append', 'memory_write']);
-// job 只有 start / stop 算动手：peek 和 list 属于读取，直接放行；
-// 每次都弹确认的话，这个档位下没法看后台任务。
-const RISKY_JOB_ACTIONS = new Set(['start', 'stop']);
-
-function isRisky(name, args) {
-  if (name === 'job') return RISKY_JOB_ACTIONS.has(String(args?.action || '').trim().toLowerCase());
-  return RISKY_TOOLS.has(name);
-}
-// 到步数上限的收尾那一轮只留 finish：工具定义还在，模型不会把调用当正文吐出来，
-// 又只够得着收尾这一个动作。tool_choice:'none' 走不通，网关会把 tools 整段剥掉。
-// 记忆关掉时这两个工具整条都不发：工具清单和提示词保持一致。
-const MEMORY_TOOLS = new Set(['memory_read', 'memory_write']);
-
-/** 当前设置下这一轮发给接口的工具定义。 */
-function toolsFor(memoryOn) {
-  if (memoryOn) return toolDefinitions;
-  return toolDefinitions.filter((d) => !MEMORY_TOOLS.has(d.function?.name));
-}
-// 上下文估算的安全系数。偏低有两处：tools schema 不在 messages 里，
-// 按 4 字符 1 token 估算代码和 JSON 也偏乐观。
-// 偏差随内容变化，取一个中位数兜住，提前压缩，不等超出窗口才发现。
-const TOKEN_SAFETY = 1.15;
-// 会落盘的工具：用来判断一轮里到底有没有产出
-const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'notebook_write', 'notebook_append']);
-// 「有进展」只认落下的文件。笔记本追加不算产物：它能把原地打转洗成「有产物」，
-// 收口门槛就被绕过去了。
-const PROGRESS_TOOLS = new Set(['write_file', 'edit_file']);
-// 一轮里最多压缩几次。这条线不是调节手段，是保险丝：正常收敛靠下面「折完变没变小」的判断，
-// 只有它反复折却不缩小时才靠这个数兜住，免得不缩的循环把每步都变成一次全段重建。
-const MAX_COMPACT_PER_RUN = 10;
-// 一次摘要吃多少字：超出的部分按块折，锚点跟着每块前移，绝不切掉头部还把锚点推到最后
-const COMPACT_CHUNK = 16000;
-const MAX_COMPACT_CHUNKS = 4;
-
-/**
- * 重复检测的签名：按工具语义归一，而不是按参数原文。
- * read_file 换个 offset/limit 读同一个文件、shell 多打两个空格跑同一条命令，
- * 在原文签名下都算「新动作」，于是 46 步一次都抓不到；语义签名下它们是同一个动作。
- */
-function toolSignature(name, args, raw) {
-  const a = args && typeof args === 'object' ? args : {};
-  const s = (v) => String(v == null ? '' : v).trim();
-  switch (name) {
-    case 'read_file':
-    case 'read_doc':
-    case 'read_image':
-      // 行范围不算：同一个文件读第二段只是往下看，不是新情况
-      return name + '|' + s(a.path);
-    case 'grep':
-      return 'grep|' + s(a.path) + '|' + s(a.pattern);
-    case 'glob':
-      return 'glob|' + s(a.pattern) + '|' + s(a.path);
-    case 'shell':
-      return 'shell|' + s(a.command).replace(/\s+/g, ' ');
-    default:
-      return name + '|' + String(raw || '').replace(/\s+/g, ' ').trim();
-  }
-}
-// 连续这么多步只有只读、且还没有任何产物，就要求它先落盘，避免读到撞上限
-
-/** 一次请求的花费；单价按 元/百万 token。 */
-function costOf(u, price) {
-  const miss = Number.isFinite(u.miss) ? u.miss : Math.max(0, (u.prompt || 0) - (u.cached || 0));
-  return (miss * price.in + (u.cached || 0) * price.cached + (u.completion || 0) * price.out) / 1000000;
-}
-
-const SUMMARIZER =
-  '你在压缩一段终端 agent 的对话记录。输出一段不超过 400 字的摘要，保留：用户的目标和约束、已经做了什么、关键决定和原因、产物的文件路径、还没做完的事。丢掉命令输出的细节、重复的尝试和客套话。只输出摘要正文。';
-
-/** 会话 id 解析：{ at: 创建时间, suffix: 撞车后缀 }；解析不出来给 null。 */
-function parseSessionId(id) {
-  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z(?:-([a-z0-9]+))?$/.exec(String(id || ''));
-  if (!m) return null;
-  const at = new Date(m[1] + 'T' + m[2] + ':' + m[3] + ':' + m[4] + '.' + m[5] + 'Z');
-  return Number.isNaN(at.getTime()) ? null : { at, suffix: m[6] || '' };
-}
-
-/** 会话创建那天的本地日期（YYYY-MM-DD）；解析不出来给 null。 */
-export function sessionDay(id) {
-  const parsed = parseSessionId(id);
-  return parsed ? dayString(parsed.at) : null;
-}
-
-/** 会话 id 是去掉冒点的 ISO 时间（UTC）；转成本地时间当目录名，例如 15-35-28-676。 */
-function sessionDirName(id) {
-  const parsed = parseSessionId(id);
-  if (!parsed) return String(id || 'session').replace(/[^\w-]/g, '-');
-  const at = parsed.at;
-  const p = (n, w) => String(n).padStart(w || 2, '0');
-  const stamp = p(at.getHours()) + '-' + p(at.getMinutes()) + '-' + p(at.getSeconds()) + '-' + p(at.getMilliseconds(), 3);
-  // 撞过车的 id 带后缀：目录名也跟着带，否则同毫秒的两个会话会共用同一个产物目录
-  return parsed.suffix ? stamp + '-' + parsed.suffix : stamp;
-}
-
-// 这里只放一轮里不会变的内容：system prompt 是前缀的第一条消息，改一个字，
-// 服务端已经算好的 KV 缓存就整段作废。
-function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, workDir, memoryIndex, notebookName, notebookExists, memoryOn, maxWallMin, checkpointSteps, repeatLimit, summary }) {
+// ── prompt ──
+export function buildSystemPrompt({
+  cwd,
+  workspaceDir,
+  notebookDir,
+  memoryDir,
+  workDir,
+  memoryIndex,
+  notebookName,
+  notebookExists,
+  memoryOn,
+  maxWallMin,
+  checkpointSteps,
+  repeatLimit,
+  summary,
+}) {
   const notebookPath = notebookName ? path.join(notebookDir, notebookName) : notebookDir;
-  // 记忆关掉时这几处提到的工具都不发了，提示词里也不能留：说了却不给，模型会去硬调。
   const riskyNames = memoryOn
     ? 'shell、write_file、edit_file、notebook_write、notebook_append、memory_write'
     : 'shell、write_file、edit_file、notebook_write、notebook_append';
@@ -135,7 +53,7 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     ? 'write_file / edit_file / notebook_write / memory_write'
     : 'write_file / edit_file / notebook_write';
   const lines = [
-    '你是 mini agent：一个模型 + 一个循环 + 几个工具，运行在用户的终端里。',
+    '你是 bareloop：一个模型 + 一个循环 + 几个工具，运行在用户的终端里。',
     '',
     '## 环境',
     '- 系统：' + os.type() + ' ' + os.release() + '（' + os.arch() + '）',
@@ -219,13 +137,119 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
   return lines.join('\n');
 }
 
-/** 压缩时用：把一个事件写成一行给人看的文字。 */
-function describe(ev) {
+// ── support ──
+/** Tool output larger than this is written to disk and summarized in context. */
+export const TOOL_OUTPUT_LIMIT = 12000;
+
+/** Per-tool context budget; results smaller than this are not compressed. */
+export const TOOL_BUDGET = { web_search: 1200, source_read: 5000, fetch_url: 6500, grep: 9000, glob: 4000, job: 4000 };
+
+/**
+ * Informational tools: they read local files or the source registry but do not
+ * mutate it. Used for the "nothing written yet" nudge.
+ */
+export const INFORMATIONAL_TOOLS = new Set([
+  'read_file',
+  'read_doc',
+  'read_image',
+  'grep',
+  'glob',
+  'source_read',
+  'notebook_list',
+  'notebook_read',
+  'memory_read',
+]);
+
+/**
+ * Tools that write the shared source registry. They are safe to run in
+ * parallel because `withSources` serializes the read-modify-write per directory.
+ */
+export const SOURCE_WRITING_TOOLS = new Set(['web_search', 'fetch_url']);
+
+/** Tools that may run concurrently. */
+export const PARALLEL_TOOLS = new Set([...INFORMATIONAL_TOOLS, ...SOURCE_WRITING_TOOLS]);
+
+/** Tools whose results are the requested content and pass through untouched. */
+export const PASSTHROUGH_TOOLS = new Set(['read_file', 'read_doc']);
+
+/** Tools that change the disk (user files, notebooks, memory, shell). */
+export const DIRTY_TOOLS = new Set([
+  'shell',
+  'write_file',
+  'edit_file',
+  'notebook_write',
+  'notebook_append',
+  'memory_write',
+]);
+
+/** Tools that need approval in `confirm` mode. */
+export const RISKY_TOOLS = new Set(['shell', 'write_file', 'edit_file', 'notebook_write', 'notebook_append', 'memory_write']);
+
+/** `job` is risky only for actions that start or stop a process. */
+const RISKY_JOB_ACTIONS = new Set(['start', 'stop']);
+
+/** Tools that create user-visible artifacts. */
+export const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'notebook_write', 'notebook_append']);
+
+/** Tools that count as progress; notebook appends alone do not. */
+export const PROGRESS_TOOLS = new Set(['write_file', 'edit_file']);
+
+/** Tool definitions that depend on the memory switch. */
+const MEMORY_TOOLS = new Set(['memory_read', 'memory_write']);
+
+/** Context estimate safety factor. */
+export const TOKEN_SAFETY = 1.15;
+
+/** Compact at most this many times per run. */
+export const MAX_COMPACT_PER_RUN = 10;
+
+/** Summary chunk size and chunk limit per compaction. */
+export const COMPACT_CHUNK = 16000;
+export const MAX_COMPACT_CHUNKS = 4;
+
+export function isRisky(name, args) {
+  if (name === 'job') return RISKY_JOB_ACTIONS.has(String(args?.action || '').trim().toLowerCase());
+  return RISKY_TOOLS.has(name);
+}
+
+/** Tool definitions to send for the current memory setting. */
+export function toolsFor(memoryOn) {
+  if (memoryOn) return toolDefinitions;
+  return toolDefinitions.filter((d) => !MEMORY_TOOLS.has(d.function?.name));
+}
+
+/**
+ * Normalized signature for repeat detection. Reading another range of the same
+ * file or rerunning an equivalent shell command is the same action.
+ */
+export function toolSignature(name, args, raw) {
+  const a = args && typeof args === 'object' ? args : {};
+  const s = (v) => String(v == null ? '' : v).trim();
+  switch (name) {
+    case 'read_file':
+    case 'read_doc':
+    case 'read_image':
+      return name + '|' + s(a.path);
+    case 'grep':
+      return 'grep|' + s(a.path) + '|' + s(a.pattern);
+    case 'glob':
+      return 'glob|' + s(a.pattern) + '|' + s(a.path);
+    case 'shell':
+      return 'shell|' + s(a.command).replace(/\s+/g, ' ');
+    default:
+      return name + '|' + String(raw || '').replace(/\s+/g, ' ').trim();
+  }
+}
+
+export const SUMMARIZER =
+  '你在压缩一段终端 agent 的对话记录。输出一段不超过 400 字的摘要，保留：用户的目标和约束、已经做了什么、关键决定和原因、产物的文件路径、还没做完的事。丢掉命令输出的细节、重复的尝试和客套话。只输出摘要正文。';
+
+/** Render one event as a single line for the summarizer. */
+export function describe(ev) {
   if (ev.type === 'user') return '用户：' + ev.content;
   if (ev.type === 'assistant') {
     const m = ev.message || {};
     const calls = (m.tool_calls || []).map((c) => c.function?.name).join('、');
-    // 正文可能是一整份文件：摘要用不到那么多，分块折叠也需要一个上界
     const body = String(m.content || '').slice(0, 1500);
     return '助手：' + body + (calls ? '（调用工具：' + calls + '）' : '');
   }
@@ -233,11 +257,8 @@ function describe(ev) {
   return '';
 }
 
-/**
- * 把待折叠的事件按 describe 出来的字数切块：事件不拆开，锚点才能整块前移。
- * 超长时切文本会把最早那截悄悄丢掉——锚点已经越过它，之后再也带不上。
- */
-function chunkEvents(events, maxChars) {
+/** Split events into groups of at most `maxChars`; events are never split. */
+export function chunkEvents(events, maxChars) {
   const groups = [];
   let cur = [];
   let size = 0;
@@ -255,10 +276,116 @@ function chunkEvents(events, maxChars) {
   return groups;
 }
 
-/**
- * Agent 内核：与界面无关，只通过事件汇报进度。
- * 事件：thinking / delta / reply / tool / tool_result / end / aborted / error / notice
- */
+/** Cost of one request; `price` is CNY per million tokens. */
+export function costOf(usage, price) {
+  const miss = Number.isFinite(usage.miss) ? usage.miss : Math.max(0, (usage.prompt || 0) - (usage.cached || 0));
+  return (miss * price.in + (usage.cached || 0) * price.cached + (usage.completion || 0) * price.out) / 1000000;
+}
+
+export function buildUsageReport({ events, config, miniDir, compactTokens, keepRounds, systemPrompt, estimate }) {
+  const info = modelInfo(config.model, miniDir);
+  const pricing = readPricing(miniDir);
+  const limit = Number(info.context) || 0;
+
+  let runStart = -1;
+  events.forEach((ev, i) => {
+    if (ev.type === 'user') runStart = i;
+  });
+
+  const make = () => ({ prompt: 0, completion: 0, cached: 0, miss: 0, cost: 0, steps: 0, priced: true, cacheKnown: true });
+  const totals = make();
+  const run = make();
+  let last = null;
+
+  events.forEach((ev, i) => {
+    if (!ev.usage) return;
+    const u = ev.usage;
+    const price = pricing[ev.model || config.model] || null;
+    const cost = price ? costOf(u, price) : null;
+    for (const box of i > runStart ? [totals, run] : [totals]) {
+      box.prompt += u.prompt || 0;
+      box.completion += u.completion || 0;
+      box.cached += u.cached || 0;
+      box.miss += Number.isFinite(u.miss) ? u.miss : Math.max(0, (u.prompt || 0) - (u.cached || 0));
+      if (ev.type === 'assistant') box.steps += 1;
+      if (u.cacheKnown === false) box.cacheKnown = false;
+      if (cost == null) box.priced = false;
+      else box.cost += cost;
+    }
+    if (ev.type === 'assistant') last = { usage: u, timing: ev.timing || null, model: ev.model || config.model };
+  });
+
+  let contextTokens = 0;
+  let estimated = false;
+  if (last) contextTokens = (last.usage.prompt || 0) + (last.usage.completion || 0);
+  if (!contextTokens) {
+    const view = buildMessages(events, { keepRounds });
+    contextTokens = estimate([{ role: 'system', content: systemPrompt(view.summary) }, ...view.messages]);
+    estimated = true;
+  }
+
+  let speed = null;
+  if (last) {
+    const t = last.timing || {};
+    const out = last.usage.completion || 0;
+    const totalMs = Number(t.totalMs) || 0;
+    const ttftMs = Number(t.ttftMs) || 0;
+    const decodeMs = Number(t.decodeMs) || 0;
+    /* Some gateways buffer the whole answer; fall back to end-to-end speed. */
+    const span = decodeMs >= 300 ? decodeMs : totalMs;
+    speed = {
+      tps: out && span ? Math.round((out / (span / 1000)) * 10) / 10 : 0,
+      ttftMs,
+      totalMs,
+      decodeMs,
+      completion: out,
+    };
+  }
+
+  const strip = (box) => ({
+    prompt: box.prompt,
+    completion: box.completion,
+    cached: box.cached,
+    miss: box.miss,
+    cost: box.priced ? Math.round(box.cost * 1e6) / 1e6 : null,
+    steps: box.steps,
+    cacheKnown: box.cacheKnown,
+  });
+  return {
+    model: config.model,
+    context: { tokens: contextTokens, limit, compactAt: compactTokens, keepRounds, estimated },
+    last: speed,
+    run: strip(run),
+    session: strip(totals),
+    price: pricing[config.model] || null,
+  };
+}
+
+// ── agent ──
+/** Parse a session id into `{ at, suffix }`; null when malformed. */
+function parseSessionId(id) {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z(?:-([a-z0-9]+))?$/.exec(String(id || ''));
+  if (!m) return null;
+  const at = new Date(m[1] + 'T' + m[2] + ':' + m[3] + ':' + m[4] + '.' + m[5] + 'Z');
+  return Number.isNaN(at.getTime()) ? null : { at, suffix: m[6] || '' };
+}
+
+/** Local date of the session's creation; null when the id is malformed. */
+export function sessionDay(id) {
+  const parsed = parseSessionId(id);
+  return parsed ? dayString(parsed.at) : null;
+}
+
+/** Local time-of-day used as the work-directory name. */
+function sessionDirName(id) {
+  const parsed = parseSessionId(id);
+  if (!parsed) return String(id || 'session').replace(/[^\w-]/g, '-');
+  const at = parsed.at;
+  const p = (n, w) => String(n).padStart(w || 2, '0');
+  const stamp = p(at.getHours()) + '-' + p(at.getMinutes()) + '-' + p(at.getSeconds()) + '-' + p(at.getMilliseconds(), 3);
+  return parsed.suffix ? stamp + '-' + parsed.suffix : stamp;
+}
+
 export class Agent extends EventEmitter {
   constructor({ config, cwd, workspaceDir, notebookDir, memoryDir, miniDir }) {
     super();
@@ -268,11 +395,8 @@ export class Agent extends EventEmitter {
     this.notebookDir = notebookDir;
     this.memoryDir = memoryDir;
     this.miniDir = miniDir;
-    // 运行参数（步数上限、压缩线、保留轮数、过滤、审批超时、只读催促）都来自设置，
-    // 每轮开头重新读一次：界面里改完下一轮就生效，不用重启进程。
     this.applySettings();
     this.runSeq = 0;
-    // 笔记本是「一会话一本」：路径由会话决定，工具层通过这个取值函数拿到当前会话那本
     this.execute = createTools({
       cwd,
       workspaceDir,
@@ -289,72 +413,63 @@ export class Agent extends EventEmitter {
     this.notebookName = null;
     this.notebookFile = null;
     this.notebookExists = false;
-    this.pending = new Map(); // 等用户点允许的工具调用：callId → { id, name, args, resolve }
+    this.pending = new Map();
     this.approvalMode = readApproval(miniDir);
   }
 
-  /** 重新读一遍设置：界面改过的运行参数在这里落到实例上。 */
+  /** Re-read runtime settings at the start of each run. */
   applySettings() {
     const s = limits(this.miniDir);
     this.maxSteps = s.maxSteps;
     this.keepRounds = s.keepRounds;
     this.compactTokens = s.compactTokens;
-    // 墙钟预算：设置里存分钟，循环里按毫秒算
     this.maxWallMs = s.maxWallMin * 60000;
     this.filterOff = s.filterOff;
     this.filterMinTokens = s.filterMinTokens;
     this.filterMaxCalls = s.filterMaxCalls;
-    this.approvalTimeout = s.approvalTimeout * 1000; // 设置里是秒，定时器要毫秒
+    this.approvalTimeout = s.approvalTimeout * 1000;
     this.nudgeAfterReadonly = s.nudgeAfterReadonly;
     this.checkpointSteps = s.checkpointSteps;
     this.repeatLimit = s.repeatLimit;
     this.memoryOn = Boolean(s.memoryOn);
-    // 开关会改发给接口的 tools，估算和收尾工具都得跟着重算
     this.toolDefs = toolsFor(this.memoryOn);
     this.closingTools = this.toolDefs.filter((d) => d.function?.name === 'finish');
     this._toolTokens = null;
     return s;
   }
 
-  /** 算出当天的工作目录，并重新读一遍记忆索引。 */
+  /** Resolve today's work directory and reload the memory index. */
   async prepare() {
     this.day = dayString(new Date());
-    // 会话可以绑在用户指定的文件夹上（新建时选的）；没指定就还是 workspace/会话创建日/会话。
-    // 日期段按会话 id 里的创建时间算，不按今天：跨午夜续做时目录不能中途换一个，
-    // 否则前半夜写的产物留在旧目录，模型按提示词里的路径再也找不到。
+    /* The date segment follows the session's creation day so a session that
+     * crosses midnight keeps writing into the same directory. */
     const pinned = String(this.session.meta?.workDir || '').trim();
     const day = sessionDay(this.session.id) || this.day;
     this.workDir = pinned || path.join(this.workspaceDir, day, sessionDirName(this.session.id));
-    // 记忆关掉就整段不碰：不读文件、不进提示词，索引里的内容也就不会让前缀缓存作废
     this.memoryIndex = this.memoryOn ? await readIndex(this.memoryDir) : '';
-    // 一会话一本：路径只由会话 id 决定，跨天续做还是同一本，不用模型自己猜目录名。
     this.notebookName = sessionStamp(this.session.id) + '.md';
     this.notebookFile = path.join(this.notebookDir, this.notebookName);
-    // notebookExists 不在这里重读。它进系统提示，值一变 prompt 就变几个字，
-    // 整段前缀缓存作废。「现在有没有内容」模型自己写过就知道；
-    // 会话开头算一次就冻结，见 freezeNotebookState。
     await fs.mkdir(this.workDir, { recursive: true }).catch(() => {});
     return { day: this.day, dir: this.workDir };
   }
 
   /**
-   * 会话开头算一次"笔记本有没有内容"，之后整个会话冻结。
-   * 它决定系统提示里那句"已有内容，续做前先读回来"怎么措辞，属于前缀的一部分，
-   * 一轮都不能变；恢复旧会话时算出来的才是对的值。
+   * Freeze whether this session's notebook exists. The value is part of the
+   * system prompt, so it is computed once at session start and never changes.
    */
   async freezeNotebookState() {
     this.notebookExists = await exists(this.notebookFile);
     return this.notebookExists;
   }
 
-  /** 建好三个目录：每个 Agent 独占一个会话，但目录是所有会话共用的。 */
+  /** Create the shared data directories. */
   async ensureDirs() {
     await fs.mkdir(this.workspaceDir, { recursive: true });
     await fs.mkdir(this.notebookDir, { recursive: true });
     await fs.mkdir(this.memoryDir, { recursive: true });
   }
 
-  /** 启动时调用：建好目录，打开或新建会话。 */
+  /** Start up: create directories, then open or create the current session. */
   async init() {
     await this.ensureDirs();
     const info = await this.session.init();
@@ -363,11 +478,7 @@ export class Agent extends EventEmitter {
     return info;
   }
 
-  /**
-   * 打开指定会话，不碰 .mini/current。
-   * 多会话下每个 Agent 只服务一个会话，这个指针该由「界面切到哪个」决定，
-   * 不能被后台刚醒过来的那个会话改掉。
-   */
+  /** Open a specific session without changing `.mini/current`. */
   async openSession(id) {
     await this.ensureDirs();
     await this.session.open(id, { touchCurrent: false });
@@ -376,12 +487,9 @@ export class Agent extends EventEmitter {
     return { id: this.session.id, title: this.session.title(), count: this.session.events.length, dir: this.workDir };
   }
 
-  /** 另起一个新会话（多会话下也就是另起一个 Agent）。 */
+  /** Create a new session and return its id. */
   async startNew(workDir) {
-    await this.ensureDirs();
-    await this.session.create({ model: this.config.model, cwd: this.cwd, workDir });
-    await this.prepare();
-    this.notebookExists = false; // 新会话的笔记本名不可能已经存在
+    await this.newSession(workDir);
     return this.session.id;
   }
 
@@ -391,7 +499,6 @@ export class Agent extends EventEmitter {
       workspaceDir: this.workspaceDir,
       notebookDir: this.notebookDir,
       memoryDir: this.memoryDir,
-      day: this.day,
       workDir: this.workDir,
       memoryIndex: this.memoryIndex,
       notebookName: this.notebookName,
@@ -405,18 +512,16 @@ export class Agent extends EventEmitter {
   }
 
   /**
-   * 上下文 token 估算：消息估 + 工具 schema 估，再乘安全系数。
-   * 工具 schema 每步都发给接口，但它不在 messages 里，以前完全没算进去。
+   * Estimate tokens for messages plus tool schemas, with a safety factor.
+   * Tool definitions are sent with every call but are not part of messages.
    */
   estimate(messages) {
     if (this._toolTokens == null) this._toolTokens = estimateText(JSON.stringify(this.toolDefs || toolDefinitions));
     return Math.ceil((estimateTokens(messages) + this._toolTokens) * TOKEN_SAFETY);
   }
 
-  /** 每次调用模型前装配上下文；超过阈值就先压缩一次。 */
+  /** Assemble context for the next model call, compacting when above the limit. */
   async context({ signal } = {}) {
-    // 记忆索引不在这里读：它嵌在 system prompt 里，轮内每步重读一次，写记忆就会让前缀整段失效。
-    // 每轮开头的 prepare() 已经重读过。
     const build = () => {
       const view = buildMessages(this.session.events, { keepRounds: this.keepRounds });
       return {
@@ -425,9 +530,6 @@ export class Agent extends EventEmitter {
       };
     };
     let { view, messages } = build();
-    // 压缩按「又长了多少」重新触发，不再是一轮只折一次：单轮长任务折完一次之后
-    // 上下文还会继续涨，后半程等于没有约束。两条闸防它反过来作乱 ——
-    // 折完没怎么变小，就等它再长 50% 才试第二次；一轮最多折 MAX_COMPACT_PER_RUN 次。
     const est = this.estimate(messages);
     const grew = !this.compactAt || est > this.compactAt * 1.5;
     if (est > this.compactTokens && grew && this.compactCount < MAX_COMPACT_PER_RUN) {
@@ -436,17 +538,13 @@ export class Agent extends EventEmitter {
         ({ view, messages } = build());
         const after = this.estimate(messages);
         this.compactCount += 1;
-        // 折完至少要小一圈，才值得等下一次再折：折叠点之后的前缀每次都会失效，
-        // 折了却不小等于白付一次全段重建。没小就把门槛抬高一半，压住这种循环。
+        /* Only keep compacting when the context actually shrank; otherwise
+         * raise the threshold to avoid rebuilding the prefix every step. */
         this.compactAt = after <= est * 0.75 ? after : Math.round(est * 1.5);
       } else {
-        // 折不动分两种：事件还没攒够一组可折的（不花模型调用，下一步再看就行），
-        // 和摘要调用本身失败（这个才需要等它再长一半再试，免得每步都白花一次调用）。
         const nothingToFold = r.reason === '没有可以折叠的历史';
         if (!nothingToFold) this.compactAt = est;
         if (!this.compactCount) {
-          // 在这里就地回收较早的工具输出得不偿失：改写历史会让这段之后的前缀全部作废，
-          // 下一步又恢复完整历史，等于付一次全段重建。现在只提示，不动历史。
           this.emit('notice', '上下文超过阈值，但这一轮没有可折叠的历史：靠入口过滤压，不做事后回收');
         }
       }
@@ -454,12 +552,11 @@ export class Agent extends EventEmitter {
       this.compactCapped = true;
       this.emit('notice', '这一轮已经折叠 ' + this.compactCount + ' 次，不再折：再走只会逼近窗口上限，该收尾了');
     }
-    // 临时提醒只出现在紧接着的这一步：它不写进会话，下一步刷新上下文时就自然消失
+    /* One-shot reminders are not written to the session. */
     if (this.pendingNudge) {
       messages.push({ role: 'user', content: this.pendingNudge });
       this.pendingNudge = null;
     }
-    // 同理：后台任务的提醒也只出现一次，不写进会话
     if (this.pendingJobs) {
       messages.push({ role: 'user', content: this.pendingJobs });
       this.pendingJobs = null;
@@ -468,13 +565,9 @@ export class Agent extends EventEmitter {
   }
 
   /**
-   * 把最近 K 轮之前的历史折叠成一段摘要，追加一条 summary 事件。
-   * 摘要上记锚点（from 是保留区间的起点下标，keepUser 是轮内折叠时留下的那条用户消息）：
-   * 下次 buildMessages 从锚点起算，不按「最后一个摘要之后」切。
-   *
-   * 轮数不满 keepRounds 的单轮任务，dropped 恒为空，按轮折叠永远失败；
-   * 这时退一步折轮内：整组丢这一轮最前面的几步，用户消息留在最前面不动。
-   * 每次折叠都会让折叠点之后的前缀失效，所以一轮折几次、什么时候折，由 context() 的闸门控制。
+   * Fold history into a summary event. The summary records an anchor (`from`)
+   * and the kept user message for in-round folding. A single long round falls
+   * back to folding whole assistant/tool groups.
    */
   async compact({ signal } = {}) {
     const events = this.session.events;
@@ -494,9 +587,6 @@ export class Agent extends EventEmitter {
       dropped = events.slice(view.keepIndex, cut);
     }
     if (!dropped.length) return { compacted: false, reason: '没有可以折叠的历史' };
-    // 折叠区间的起点：摘要覆盖的是 [start, 末尾)。超长时不切文本——切掉头部却把锚点
-    // 前移到整段之后，等于把那截永久丢掉；改成按块折，每折一块锚点前移一块，
-    // 没折到的部分留在上下文里，下一次压缩接着折。
     const start = view.dropped.length ? view.start : view.keepIndex;
     const groups = chunkEvents(dropped, COMPACT_CHUNK);
     let anchor = start;
@@ -506,7 +596,6 @@ export class Agent extends EventEmitter {
       for (const group of groups.slice(0, MAX_COMPACT_CHUNKS)) {
         const transcript = group.map(describe).filter(Boolean).join('\n');
         if (!transcript.trim()) {
-          // 这一段只有 usage / rename 这类不进上下文的记录：锚点照样前移，不花模型调用
           anchor += group.length;
           const carry = prev || '（这一段只有记录性事件，没有可摘要的内容）';
           await this.session.append({ type: 'summary', content: carry, from: anchor, ...(keepUser >= 0 ? { keepUser } : {}) });
@@ -529,7 +618,6 @@ export class Agent extends EventEmitter {
           signal,
         });
         if (out.usage) {
-          // 摘要这次调用也花钱，单独记一笔；摘要事件不进上下文
           await this.session.append({ type: 'usage', model: this.config.model, usage: out.usage, timing: out.timing, source: 'compact' });
         }
         const text = String(out.message.content || '').trim();
@@ -552,29 +640,23 @@ export class Agent extends EventEmitter {
   }
 
   /**
-   * 工具结果进上下文前的唯一一道关：工程层先削，压不动的大结果再让模型抽一次事实。
-   * 在这里动手没有额外成本：内容还没发给模型，不存在打断前缀缓存的问题。
+   * Fit a tool result into the context budget. Deterministic compression runs
+   * first; sufficiently large results may get one model extraction, and an
+   * oversized result is written to disk with its path returned.
    */
   async fit(result, name, { signal } = {}) {
     const raw = String(result.text ?? '');
-    // 内容型工具自己已经按 offset/length 分好段，这里原样放行
     if (PASSTHROUGH_TOOLS.has(name)) return raw;
     const budget = TOOL_BUDGET[name] ?? TOOL_OUTPUT_LIMIT;
-    // 工程层先压一次：首段、命中报错/超时/端口的关键行、末段都留着，
-    // meta 带回「省了多少行」。这句话必须跟着内容一起发。不说清丢了什么，
-    // 模型会以为命令没输出，然后重跑一遍。
     const packed = compress(raw, budget);
     let body = packed.text;
     let note = packed.meta ? compressNote(packed.meta) + '\n' : '';
 
-    // 模型层：只对真正大的结果开，且一轮有次数上限
     if (!this.filterOff && estimateText(body) > this.filterMinTokens && this.filterCalls < this.filterMaxCalls) {
       this.filterCalls += 1;
       try {
         const out = await extract({ text: body, name, maxChars: budget, config: this.config, signal });
         const fact = String(out?.text ?? '').trim();
-        // 模型说「无关键内容」时不能空手交回去：模型会以为命令没输出。
-        // 退回工程层已经保住的首/关键/末三段，多花几十行比重跑一轮便宜。
         if (fact && !/^无关键内容[。.]?$/.test(fact)) {
           body = fact;
           note = '（原文 ' + raw.length + ' 字符，只留会影响下一步的事实）\n';
@@ -586,7 +668,7 @@ export class Agent extends EventEmitter {
           this.emit('notice', name + ' 的输出抽不出事实，保留压缩后的原文');
         }
       } catch {
-        /* 过滤失败就用工程层的结果，不影响主流程 */
+        /* Filtering is best effort. */
       }
     }
 
@@ -598,25 +680,24 @@ export class Agent extends EventEmitter {
       await fs.mkdir(dir, { recursive: true });
       await fs.writeFile(file, String(result.output ?? raw), 'utf8');
     } catch {
-      return note + body; // 落盘失败就照压缩后的给模型
+      return note + body;
     }
-    // body 已经压到预算内，而且是保过「首/关键/末」的，再按 0.6 砍一刀就把末段丢了
     return '（输出共 ' + raw.length + ' 字符，完整内容已存到 ' + file + '，需要时用 read_file 读）\n' + note + body;
   }
 
-  // ── 会话管理 ────────────────────────────────────────────────
-
+  /** Create a new session, preparing directories and notebook state. */
   async newSession(workDir) {
+    await this.ensureDirs();
     await this.session.create({ model: this.config.model, cwd: this.cwd, workDir });
     await this.prepare();
-    await this.freezeNotebookState(); // 新会话的笔记本名不可能已经存在
+    await this.freezeNotebookState();
   }
 
   async listSessions() {
     return this.session.list();
   }
 
-  /** 换模型：从下一次调用模型开始生效，顺手记住这次选择。 */
+  /** Switch model; takes effect on the next call and is remembered. */
   async setModel(model) {
     const name = String(model || '').trim();
     if (!name) return { ok: false, reason: '模型为空' };
@@ -626,9 +707,7 @@ export class Agent extends EventEmitter {
     return { ok: true, model: name };
   }
 
-  // ── 审批 ────────────────────────────────────────────────────
-
-  /** 换审批档位：auto 直接跑，confirm 时 shell 和写文件要用户点允许。 */
+  /** Change approval mode. */
   setApproval(mode) {
     const r = saveApproval(this.session.miniDir, mode);
     if (r.ok) {
@@ -638,7 +717,7 @@ export class Agent extends EventEmitter {
     return r;
   }
 
-  /** 还在等用户点允许的调用；界面重连后靠它画回来。 */
+  /** Calls currently waiting for approval, for reconnecting clients. */
   pendingApprovals() {
     return [...this.pending.values()].map(({ id, name, args }) => ({ id, name, args }));
   }
@@ -650,7 +729,7 @@ export class Agent extends EventEmitter {
     return { ok: true };
   }
 
-  /** 让用户决定这次调用跑不跑。中断和超时都按拒绝处理，不替用户做主。 */
+  /** Ask the user to approve a call. Aborts and timeouts count as denial. */
   askApproval({ id, name, args }, signal) {
     return new Promise((resolve) => {
       const key = String(id);
@@ -672,7 +751,7 @@ export class Agent extends EventEmitter {
     });
   }
 
-  /** 删会话；删的正好是当前会话时顺手开一个新的，避免界面指向已经不存在的文件。 */
+  /** Delete a session; if it was current, start a fresh one. */
   async deleteSession(id) {
     const wasCurrent = id === this.session.id;
     const removed = await this.session.remove(id);
@@ -681,7 +760,7 @@ export class Agent extends EventEmitter {
     return { ok: true, id, wasCurrent };
   }
 
-  /** 改名：当前会话直接追加事件，别的会话写进它自己的文件。 */
+  /** Rename a session; the current session appends an event to its own log. */
   async renameSession(id, title) {
     const t = String(title || '').replace(/\s+/g, ' ').trim().slice(0, 80);
     if (!t) return { ok: false, reason: '标题为空' };
@@ -695,15 +774,17 @@ export class Agent extends EventEmitter {
     return ok ? { ok: true, title: t } : { ok: false, reason: '写入失败' };
   }
 
-  /** 按 id 或 id 前缀恢复一个会话；当前会话是追加日志，不会有未落盘的内容。 */
+  /** Resume by full id or unique prefix. */
   async resume(id) {
     const list = await this.listSessions();
     const exact = list.find((s) => s.id === id);
     const matches = exact ? [exact] : list.filter((s) => s.id.startsWith(id));
     if (!matches.length) return { ok: false, reason: '没有这个会话：' + id };
-    // 前缀撞车时列出候选，让用户补全 id；猜错会把新消息写进另一个会话
     if (matches.length > 1) {
-      const shown = matches.slice(0, 6).map((s) => s.id + (s.title ? '  ' + s.title : '')).join('\n    ');
+      const shown = matches
+        .slice(0, 6)
+        .map((s) => s.id + (s.title ? '  ' + s.title : ''))
+        .join('\n    ');
       return {
         ok: false,
         reason:
@@ -713,7 +794,7 @@ export class Agent extends EventEmitter {
     const hit = matches[0];
     await this.session.open(hit.id);
     await this.prepare();
-    await this.freezeNotebookState(); // 换了笔记本：提示词里「有没有内容」要按新会话重算
+    await this.freezeNotebookState();
     return { ok: true, id: hit.id, title: this.session.title(), count: this.session.events.length, dir: this.workDir };
   }
 
@@ -721,141 +802,57 @@ export class Agent extends EventEmitter {
     await this.session.append({ type: 'rename', title: String(title).trim() });
   }
 
-  /** 用户明确说"记住"的东西，直接进索引。 */
+  /** Write an explicit "remember this" fact into the memory index. */
   async remember(text) {
     const result = await appendEntries(this.memoryDir, [text]);
     if (result.added && this.memoryOn) this.memoryIndex = await readIndex(this.memoryDir);
     return result;
   }
 
-
-  /** 上下文与用量摘要：窗口占用、本轮/会话 token、缓存命中、速度、花费。 */
+  /** Context occupancy, token usage, cache hit rate, speed and cost. */
   usage() {
-    const info = modelInfo(this.config.model, this.session.miniDir);
-    const pricing = readPricing(this.session.miniDir);
-    const limit = Number(info.context) || 0;
-    const events = this.session.events;
-
-    // 本轮 = 最后一条用户消息之后的事件
-    let runStart = -1;
-    events.forEach((ev, i) => {
-      if (ev.type === 'user') runStart = i;
+    return buildUsageReport({
+      events: this.session.events,
+      config: this.config,
+      miniDir: this.session.miniDir,
+      compactTokens: this.compactTokens,
+      keepRounds: this.keepRounds,
+      systemPrompt: (summary) => this.systemPrompt(summary),
+      estimate: (messages) => this.estimate(messages),
     });
-
-    const make = () => ({ prompt: 0, completion: 0, cached: 0, miss: 0, cost: 0, steps: 0, priced: true, cacheKnown: true });
-    const totals = make();
-    const run = make();
-    let last = null;
-
-    events.forEach((ev, i) => {
-      if (!ev.usage) return; // 摘要调用也记账，但不参与上下文和速度
-      const u = ev.usage;
-      const price = pricing[ev.model || this.config.model] || null;
-      const cost = price ? costOf(u, price) : null;
-      for (const box of i > runStart ? [totals, run] : [totals]) {
-        box.prompt += u.prompt || 0;
-        box.completion += u.completion || 0;
-        box.cached += u.cached || 0;
-        box.miss += Number.isFinite(u.miss) ? u.miss : Math.max(0, (u.prompt || 0) - (u.cached || 0));
-        if (ev.type === 'assistant') box.steps += 1;
-        if (u.cacheKnown === false) box.cacheKnown = false;
-        if (cost == null) box.priced = false;
-        else box.cost += cost;
-      }
-      if (ev.type === 'assistant') last = { usage: u, timing: ev.timing || null, model: ev.model || this.config.model };
-    });
-
-    let contextTokens = 0;
-    let estimated = false;
-    if (last) contextTokens = (last.usage.prompt || 0) + (last.usage.completion || 0);
-    if (!contextTokens) {
-      // 接口没给 usage（或还没调用过模型）：按当前要发出去的上下文估一个
-      const view = buildMessages(events, { keepRounds: this.keepRounds });
-      contextTokens = this.estimate([
-        { role: 'system', content: this.systemPrompt(view.summary) },
-        ...view.messages,
-      ]);
-      estimated = true;
-    }
-
-    let speed = null;
-    if (last) {
-      const t = last.timing || {};
-      const out = last.usage.completion || 0;
-      const totalMs = Number(t.totalMs) || 0;
-      const ttftMs = Number(t.ttftMs) || 0;
-      const decodeMs = Number(t.decodeMs) || 0;
-      // 网关偶尔把整段缓冲到最后才吐，解码时间几乎为 0；那就算端到端速度
-      const span = decodeMs >= 300 ? decodeMs : totalMs;
-      speed = {
-        tps: out && span ? Math.round((out / (span / 1000)) * 10) / 10 : 0,
-        ttftMs,
-        totalMs,
-        decodeMs,
-        completion: out,
-      };
-    }
-
-    const strip = (box) => ({
-      prompt: box.prompt,
-      completion: box.completion,
-      cached: box.cached,
-      miss: box.miss,
-      cost: box.priced ? Math.round(box.cost * 1e6) / 1e6 : null,
-      steps: box.steps,
-      cacheKnown: box.cacheKnown,
-    });
-    return {
-      model: this.config.model,
-      context: { tokens: contextTokens, limit, compactAt: this.compactTokens, keepRounds: this.keepRounds, estimated },
-      last: speed,
-      run: strip(run),
-      session: strip(totals),
-      price: pricing[this.config.model] || null,
-    };
   }
 
-  // ── 主循环 ──────────────────────────────────────────────────
-
+  /** Run one user request to completion. */
   async run(text, { signal } = {}) {
     this.applySettings();
     await this.prepare();
-    // 后台任务活过一轮，下一轮得知道它们在：只在开轮时算一次，省掉每步的查询
     this.pendingJobs = await jobSummary(this.session.miniDir, this.workDir);
-    // 压缩账：折过几次、折完的体量（判断下一次该不该再折）、「到上限」只提示一次
     this.compactCount = 0;
     this.compactAt = 0;
     this.compactCapped = false;
     this.filterCalls = 0;
-    const runId = ++this.runSeq; // 一轮一个号：搜索预算、账本都按它分
-    // 墙钟预算：到点不再探索，只留 finish 收尾。以前只有步数，跑多久全凭模型自觉。
+    const runId = ++this.runSeq;
     const deadline = Date.now() + this.maxWallMs;
-    // 这一轮的产出账：采集了几步、写没写东西、有没有为「不落盘」重试过
     let writesDone = 0;
     let roundTools = 0;
     let readonlyStreak = 0;
     let noFinishRetry = 0;
-    let dirtySteps = 0; // 动过非只读工具的步数：只认真的碰过磁盘的一轮
+    let dirtySteps = 0;
     this.pendingNudge = null;
-    // 收敛账：连续几步没有产物、同一个动作原样跑了几次。
-    // 只盯只读工具会漏掉 shell：排查时几乎每步都在跑命令，正是最容易原地打转的形态。
     let exploreStreak = 0;
-    // 距离上一次判断请求走了几步：边读边写的长任务靠它触发，不再只看有没有落盘
     let stepsSinceCheckpoint = 0;
     let decisionAsked = 0;
     let decisionPending = false;
     let forceClosing = false;
     let closingWhy = '';
-    // 两张计数表：语义签名（同一目标）与原文签名（一模一样）。
     const seenSem = new Map();
     const seenExact = new Map();
-    const nudge = (text) => {
-      this.pendingNudge = this.pendingNudge ? this.pendingNudge + '\n\n' + text : text;
+    const nudge = (message) => {
+      this.pendingNudge = this.pendingNudge ? this.pendingNudge + '\n\n' + message : message;
     };
     await this.session.append({ type: 'user', content: text });
 
     try {
-      // 多一轮：最后一步只留 finish，让它把做到哪、卡在哪交代清楚，避免撞了上限白跑一轮
       for (let n = 0; n <= this.maxSteps; n++) {
         if (!forceClosing && Date.now() >= deadline) {
           forceClosing = true;
@@ -883,7 +880,6 @@ export class Agent extends EventEmitter {
             this.emit('notice', '接口没通（' + info.reason + '），' + (info.delay / 1000).toFixed(1) + ' 秒后重试第 ' + info.attempt + ' 次'),
         });
         const full = out.message;
-        // 思考内容单独存一份：只给界面看，不进上下文，免得又被传回接口
         const reasoning = String(full.reasoning || '');
         const message = { role: 'assistant', content: full.content ?? '' };
         if (full.tool_calls?.length) message.tool_calls = full.tool_calls;
@@ -901,37 +897,33 @@ export class Agent extends EventEmitter {
 
         if (calls.length === 0) {
           const said = String(message.content || '').trim();
-          // 纯聊天：这一轮一个工具都没调，本来就该直接答完
+          /* Pure chat: no tool was called, answer directly. */
           if (roundTools === 0) {
             this.emit('end', { done: false, limited: closing });
             return;
           }
-          // 决策点要的是判断：只回正文也算交差，不要求落盘
+          /* A decision checkpoint accepts prose as the deliverable. */
           if (decisionPending) {
             const decided = said || '（决策点没有给出文字，先把这一段留作阶段结果）';
             await this.session.append({ type: 'goal_done', summary: decided, auto: true, partial: true });
             this.emit('end', { done: false, summary: decided, auto: true, partial: true, limited: closing });
             return;
           }
-
-          // 已经落了产物：最后这段正文就是结论，不用死等它调 finish
+          /* An artifact was already written: this prose is the conclusion. */
           if (writesDone > 0) {
-            const text = said || '（这一轮有产物，但没有写结论文本）';
-            await this.session.append({ type: 'goal_done', summary: text, auto: true });
-            this.emit('end', { done: true, summary: text, auto: true, limited: closing });
+            const conclusion = said || '（这一轮有产物，但没有写结论文本）';
+            await this.session.append({ type: 'goal_done', summary: conclusion, auto: true });
+            this.emit('end', { done: true, summary: conclusion, auto: true, limited: closing });
             return;
           }
-          // 收尾轮里只有 finish 一个工具，它回正文就是交出来的判断。
-          // 这一段以前会掉进下面「先去落盘」的催法，可收尾轮里根本没有落盘工具，
-          // 只能白转两轮再拿到同一段文字——到墙钟或步数上限时等于把预算又烧掉两步。
+          /* In the closing round only finish is available; prose is the answer. */
           if (closing) {
-            const text = said || '（收尾轮没有给出文字，这一轮只到这里）';
-            await this.session.append({ type: 'goal_done', summary: text, auto: true, partial: true });
-            this.emit('end', { done: Boolean(said), summary: text, auto: true, partial: true, limited: true });
+            const conclusion = said || '（收尾轮没有给出文字，这一轮只到这里）';
+            await this.session.append({ type: 'goal_done', summary: conclusion, auto: true, partial: true });
+            this.emit('end', { done: Boolean(said), summary: conclusion, auto: true, partial: true, limited: true });
             return;
           }
-          // 干了一轮活但没留下文件：只提醒一次，且明确允许「这轮本来就要回答」。
-          // 以前是强压两次落盘，纯对话里跑一条命令查证也会被逼出一份没人要的文件。
+          /* Work happened without an artifact: ask once whether to write or answer. */
           if (!closing && noFinishRetry < 1 && dirtySteps > 0) {
             noFinishRetry++;
             this.emit('notice', '动过磁盘但没有产物，问它一次：该落盘还是该直接给结论');
@@ -940,7 +932,6 @@ export class Agent extends EventEmitter {
             continue;
           }
           if (said) {
-            // 还是没落盘：正文当阶段结果留下来，不谎报完成
             await this.session.append({ type: 'goal_done', summary: said, auto: true, partial: true });
             this.emit('end', { done: false, summary: said, auto: true, partial: true, limited: closing });
             return;
@@ -948,14 +939,13 @@ export class Agent extends EventEmitter {
           this.emit('end', { done: false, limited: closing });
           return;
         }
-        // 收尾轮只给了 finish；万一模型报了别的名字，一律不执行
+        /* The closing round may only call finish. */
         if (closing && !calls.every((c) => c.function?.name === 'finish')) {
           this.emit('end', { done: false, limited: true });
           return;
         }
 
         let summary = null;
-        // 先解析参数，再决定这一批调用并行还是按顺序跑
         const prepared = calls.map((call) => {
           const name = call.function?.name || '(未知工具)';
           const raw = call.function?.arguments || '';
@@ -969,7 +959,6 @@ export class Agent extends EventEmitter {
           return { call, name, args, raw, parsed };
         });
 
-        // 跑一个调用。finish 就地处理；其余返回结果，什么时候落盘由调用方决定。
         const runOne = async ({ call, name, args, raw, parsed }, deferWrite) => {
           if (name === 'finish' && parsed) {
             this.emit('tool', { name, args });
@@ -984,7 +973,6 @@ export class Agent extends EventEmitter {
           } else if (signal?.aborted) {
             result = { ok: false, text: '（用户已中断，未执行）', meta: '未执行' };
           } else {
-            // 「需要确认」档位：会改磁盘或者跑命令的调用先等用户点允许，只读工具直接放行
             const needs = this.approvalMode === 'confirm' && isRisky(name, args);
             const allowed = needs ? await this.askApproval({ id: call.id, name, args }, signal) : true;
             if (!allowed) {
@@ -997,7 +985,6 @@ export class Agent extends EventEmitter {
               };
             } else {
               try {
-                // deadline 一起交下去：一步之内的长命令不能把整轮的墙钟吃穿
                 result = await this.execute(name, args, { signal, workDir: this.workDir, runId, deadline });
               } catch (err) {
                 result = { ok: false, text: '工具执行出错：' + err.message, meta: '异常' };
@@ -1010,12 +997,10 @@ export class Agent extends EventEmitter {
           return { content, ok: Boolean(result?.ok) };
         };
 
-        // 只读工具之间没有依赖，可以并行；shell 和写入保持顺序，免得互相打架。
-        const canParallel = prepared.length > 1 && prepared.every((p) => p.parsed && READONLY_TOOLS.has(p.name));
+        const canParallel = prepared.length > 1 && prepared.every((p) => p.parsed && PARALLEL_TOOLS.has(p.name));
         let outcomes;
         if (canParallel) {
           outcomes = await Promise.all(prepared.map((p) => runOne(p, true)));
-          // 按原始顺序落盘，保证 tool 消息和 tool_calls 的顺序对得上
           for (let i = 0; i < outcomes.length; i++) {
             if (outcomes[i].finish) continue;
             await this.session.append({ type: 'tool', tool_call_id: prepared[i].call.id, content: outcomes[i].content });
@@ -1024,18 +1009,15 @@ export class Agent extends EventEmitter {
           outcomes = [];
           for (const p of prepared) outcomes.push(await runOne(p, false));
         }
-        // 成败按结果算：失败的写入不算产物，否则一段对不上的 edit 也能把整轮标成完成
         const okAt = (i) => outcomes[i]?.ok === true;
 
-        // 这一轮的产出账：连续只读又没产物，就明确要求它先落盘再继续
         roundTools += prepared.length;
-        // 动过非只读工具的步数：只有真碰过磁盘的一轮，才值得提醒「还没有产物」
-        if (prepared.some((p) => !READONLY_TOOLS.has(p.name))) dirtySteps += 1;
+        if (prepared.some((p) => DIRTY_TOOLS.has(p.name))) dirtySteps += 1;
         const stepWrote = prepared.some((p, i) => WRITE_TOOLS.has(p.name) && okAt(i));
         if (stepWrote) {
           writesDone++;
           readonlyStreak = 0;
-        } else if (prepared.every((p) => READONLY_TOOLS.has(p.name))) {
+        } else if (prepared.every((p) => INFORMATIONAL_TOOLS.has(p.name))) {
           readonlyStreak++;
         } else {
           readonlyStreak = 0;
@@ -1047,8 +1029,6 @@ export class Agent extends EventEmitter {
             '已经连续 ' + this.nudgeAfterReadonly + ' 步只读、还没有产出。如果是交付类任务，先把已有结论写成一版骨架文件（write_file），之后用 edit_file 逐段补充；如果这一轮要的是结论，就把它整理成回复。';
         }
 
-        // ── 收敛账 ────────────────────────────────────────────
-        // 有落盘就算有进展；没有落盘就记一步探索。shell 也算，排查就是靠 shell 原地打转的
         const stepProgressed = prepared.some((p, i) => PROGRESS_TOOLS.has(p.name) && okAt(i));
         if (stepProgressed) {
           exploreStreak = 0;
@@ -1058,10 +1038,6 @@ export class Agent extends EventEmitter {
           exploreStreak += 1;
         }
 
-        // 同一个动作原样复用：它证明过的东西，再跑一次不会变多
-        // 语义级的重复只提醒、不逼停：大文件分段读同一个 path 是正常读法，
-        // 拿它当打转会把正当的评审掐断。只有原样重复到 repeatLimit 次，
-        // 才算「再问一次也不会有新答案」，才允许回正文交差。
         for (const p of prepared) {
           if (!p.parsed || p.name === 'finish') continue;
           const semantic = toolSignature(p.name, p.args, p.raw);
@@ -1071,7 +1047,7 @@ export class Agent extends EventEmitter {
           seenSem.set(semantic, hitSem);
           seenExact.set(exact, hitExact);
           if (hitExact === this.repeatLimit) {
-            decisionPending = true; // 已经问的就是判断：只回正文也算交差
+            decisionPending = true;
             nudge('这一个 ' + p.name + ' 调用已经原样跑过 ' + hitExact + ' 次，结果不会因为再跑一次而变：换一个假设，或者把现在的判断写下来。');
             this.emit('notice', '同一动作重复 ' + hitExact + ' 次，要求换路或收口');
           } else if (hitSem === this.repeatLimit) {
@@ -1080,10 +1056,6 @@ export class Agent extends EventEmitter {
           }
         }
 
-        // 探索预算两条线，先到的算：
-        //  - 停滞：连续这么多步没有产物，纯读、纯命令打转走这条
-        //  - 周期：一轮里累计走了这么多步，边读边写（评审、巡检）走这条
-        // 以前只有停滞这条，而落盘会把 exploreStreak 清零，评审任务因此一次都触发不到。
         stepsSinceCheckpoint += 1;
         const stallHit = exploreStreak >= this.checkpointSteps * (decisionAsked + 1);
         const periodicHit = stepsSinceCheckpoint >= this.checkpointSteps;
@@ -1107,15 +1079,12 @@ export class Agent extends EventEmitter {
               : '已走 ' + (n + 1) + ' 步，要求先给出判断再继续'
           );
         }
-        // 探索预算翻倍还没收口：不再给工具，只留 finish
         if (!closing && exploreStreak >= this.checkpointSteps * 2) {
           forceClosing = true;
           this.emit('notice', '探索预算用尽（' + this.checkpointSteps * 2 + ' 步），下一步只收尾');
         }
 
         if (summary !== null) {
-          // 记忆不再自动写：只有用户明确说「记住」时才通过 memory_write 写一条。
-          // 自动写等于在轮末动 system prompt 里的索引，会把整段前缀缓存作废，代价正比于当时的上下文长度。
           await this.session.append({ type: 'goal_done', summary });
           this.emit('end', { done: true, summary, limited: closing });
           return;
@@ -1126,7 +1095,6 @@ export class Agent extends EventEmitter {
         }
       }
     } catch (err) {
-      // 一轮跑挂必须留痕：只发一次 SSE 时，事后无法归因是哪一步、为什么停
       const aborted = err?.name === 'AbortError' || signal?.aborted;
       try {
         await this.session.append({
@@ -1136,7 +1104,7 @@ export class Agent extends EventEmitter {
           reason: String(err?.message || err || '未知错误'),
         });
       } catch {
-        /* 会话都写不进去，那就只剩 SSE 了 */
+        /* If the session cannot be written, the SSE event is the only report. */
       }
       if (aborted) this.emit('aborted');
       else this.emit('error', err);

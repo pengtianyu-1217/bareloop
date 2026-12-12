@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bareloop 启动器（Linux / macOS）：和 Windows 上的 bareloop.exe 等价，只做转发。
-# 问答和写文件在 mini/setup.js 里，这里不管；唯一的前置步骤是没有配置时先跑它。
+# 问答和写文件在 src/config.js 里，这里不管；唯一的前置步骤是没有配置时先跑它。
 set -u
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,8 +49,8 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-entry="$here/mini/index.js"
-[ "$web" = "1" ] && entry="$here/mini/server.js"
+entry="$here/src/index.js"
+[ "$web" = "1" ] && entry="$here/src/server.js"
 [ -f "$entry" ] || fail "找不到 $entry
 安装不完整，把仓库重新拉一遍。"
 
@@ -62,12 +62,12 @@ fi
 
 command -v node >/dev/null 2>&1 || fail '没找到 node。装一个 LTS：https://nodejs.org ，或 nvm install --lts'
 
-# 没有 .mini/provider.json 就先问一遍：setup.js 自己判断，配好了立刻返回 0。
+# 没有 .mini/provider.json 就先问一遍：config.js 自己判断，配好了立刻返回 0。
 if [ "$setup" = "1" ]; then
-  ( cd "$workDir" && node "$here/mini/setup.js" --force ) || exit $?
+  ( cd "$workDir" && node "$here/src/config.js" --force ) || exit $?
   exit 0
 fi
-( cd "$workDir" && node "$here/mini/setup.js" ) || exit $?
+( cd "$workDir" && node "$here/src/config.js" ) || exit $?
 
 port="${MINI_PORT:-8787}"
 host="${MINI_HOST:-127.0.0.1}"

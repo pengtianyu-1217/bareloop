@@ -1,7 +1,8 @@
-﻿// bareloop 启动器：把「装在哪、用哪个 node、起哪条命令」收进一个 exe。
-// 只做转发，不碰模型配置——问答和写文件都在 mini/setup.js 里，改内核不用重新编译它。
-// 唯一的前置步骤是「没有配置就先跑一遍 setup.js」：它要在内核之前发生，
-// 否则内核打印一行配置错误就退出，双击的窗口跟着一闪就关，用户什么也看不到。
+﻿// bareloop launcher: resolves the install location, Node binary and command to run.
+// It only forwards. The setup wizard and provider writes live in src/config.js,
+// so kernel changes do not require recompiling this launcher. Setup runs before the
+// kernel; otherwise a configuration error exits at once and a double-clicked console
+// window closes before the message can be read.
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -34,12 +35,14 @@ class Program
             else return Fail("不认识的参数：" + a, true);
         }
 
-        string entry = Path.Combine(here, "mini", web ? "server.js" : "index.js");
+        string entry = web
+            ? Path.Combine(here, "src", "server.js")
+            : Path.Combine(here, "src", "index.js");
         if (!File.Exists(entry))
             return Fail("找不到 " + entry + "\n安装不完整，把仓库重新拉一遍。", false);
 
-        // 数据目录锚在程序目录：双击、快捷方式、从别的目录调用都落在同一处，
-        // 整个文件夹拷走就能接着用。要换地方用 --dir。
+        // Data lives next to the executable so double-click, shortcuts and calls
+        // from other directories all resolve to the same place. --dir overrides it.
         string workDir = here;
         if (dir != null)
         {
@@ -92,10 +95,10 @@ class Program
 
         if (webUrl != null)
         {
-            // 端口真的绑上再开浏览器。以前固定睡 1.5 秒，配置不对时 node 早就退出了，
-            // 浏览器还是照样弹一个连不上的空白页。
+            // Open the browser only after the port is actually bound; a bad config
+            // exits the process early and should not leave a blank page open.
             if (WaitPort(host, portNum, 10000)) OpenBrowser(webUrl);
-            else if (!p.HasExited) OpenBrowser(webUrl); // 还没绑上但进程活着，让它慢慢起
+            else if (!p.HasExited) OpenBrowser(webUrl); // Not bound yet but alive; let it start.
         }
 
         p.WaitForExit();
@@ -128,11 +131,11 @@ class Program
         return 1;
     }
 
-    // 配置问答全在 mini/setup.js 里：这里只管起它、等它、把退出码带回去。
+    // 配置问答全在 src/config.js 里：这里只管起它、等它、把退出码带回去。
     // 已经配好时脚本立刻返回 0，所以每次启动都调一遍也不需要额外的判断。
     static int RunSetup(string node, string here, string workDir, bool force)
     {
-        string script = Path.Combine(Path.Combine(here, "mini"), "setup.js");
+        string script = Path.Combine(here, "src", "config.js");
         if (!File.Exists(script))
             return Fail("找不到 " + script + "\n安装不完整，把仓库重新拉一遍。", false);
 
@@ -215,8 +218,8 @@ class Program
         return null;
     }
 
-    // 双击运行时窗口会在报错后立刻关掉，看不到原因；从命令行跑则不该停。
-    // 用父进程是不是 explorer 来区分这两种情况，比猜 TTY 可靠。
+    // A double-clicked window closes immediately after an error; a command-line
+    // run should stay open. The parent process distinguishes the two cases.
     static void Pause()
     {
         if (!FromExplorer()) return;

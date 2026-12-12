@@ -1,13 +1,19 @@
 {
-  "name": "porject-1-agent",
-  "version": "0.1.0",
+  "name": "bareloop",
+  "version": "0.2.0",
   "private": true,
-  "scripts": {
-    "start": "node mini/index.js",
-    "web": "node mini/server.js",
-    "selfcheck": "node mini/selfcheck.mjs"
-  },
+  "description": "Local terminal and web AI agent runtime.",
   "type": "module",
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "web": "node src/server.js",
+    "test": "node test/selfcheck.mjs",
+    "selfcheck": "node test/selfcheck.mjs",
+    "check": "node test/check.mjs"
+  },
   "dependencies": {
     "chalk": "^5.3.0",
     "yaml": "^2.6.0"

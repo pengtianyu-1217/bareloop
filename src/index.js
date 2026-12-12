@@ -1,12 +1,66 @@
+#!/usr/bin/env node
 import readline from 'node:readline';
 import path from 'node:path';
 import chalk from 'chalk';
 import { Agent } from './agent.js';
-import { loadConfig } from './config.js';
-import { createLineRenderer } from './render.js';
+import { loadConfig, runSetup, DEFAULTS, RULES, limits, saveSettings } from './config.js';
 import { oneLine, briefOf } from './util.js';
-import { DEFAULTS, RULES, limits, saveSettings } from './settings.js';
 
+// ── render ──
+const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\n]+\*)|(\[[^\]]+\]\([^)\s]+\))/g;
+
+function inline(text) {
+  return text.replace(INLINE, (match, code, bold, italic, link) => {
+    if (code) return chalk.yellow(code);
+    if (bold) return chalk.bold(bold.slice(2, -2));
+    if (italic) return chalk.italic(italic.slice(1, -1));
+    const m = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(link);
+    return chalk.underline(m[1]) + ' ' + chalk.dim('(' + m[2] + ')');
+  });
+}
+
+function line(text, inFence) {
+  if (/^\s*```/.test(text)) return chalk.dim(text);
+  if (inFence) return chalk.gray('│ ') + chalk.gray(text);
+  if (/^\s*#{1,6}\s/.test(text)) return chalk.bold.cyan(text.replace(/^(\s*)#{1,6}\s+/, '$1'));
+  if (/^\s*(---|\*\*\*|___)\s*$/.test(text)) return chalk.dim('─'.repeat(40));
+  const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(text);
+  if (bullet) return bullet[1] + chalk.cyan('•') + ' ' + inline(bullet[2]);
+  const ordered = /^(\s*)(\d+)\.\s+(.*)$/.exec(text);
+  if (ordered) return ordered[1] + chalk.cyan(ordered[2] + '.') + ' ' + inline(ordered[3]);
+  const quote = /^\s*>\s?(.*)$/.exec(text);
+  if (quote) return chalk.dim('▏ ') + chalk.gray(inline(quote[1]));
+  return inline(text);
+}
+
+/** 按行渲染流式文本：只在收到换行时输出，Markdown 不会被打散。 */
+export function createLineRenderer(write) {
+  let buf = '';
+  let inFence = false;
+  return {
+    push(chunk) {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const text = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        write(line(text, inFence) + '\n');
+        if (/^\s*```/.test(text)) inFence = !inFence;
+      }
+    },
+    flush() {
+      if (!buf) return;
+      write(line(buf, inFence));
+      buf = '';
+    },
+    reset() {
+      buf = '';
+      inFence = false;
+    },
+  };
+}
+
+// ── repl ──
 const FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const ICON = {
   shell: '⚡', job: '⏱',
@@ -19,8 +73,8 @@ const ICON = {
 };
 const COMMANDS = ['/new', '/sessions', '/resume', '/history', '/set', '/exit'];
 
-// 终端里能改的设置：只有运行参数。theme/accent 是网页外观，模型地址密钥在 .mini/provider.json，
-// 都不从这里改
+// Terminal-editable settings: runtime parameters only. Theme and accent are
+// web UI options; the endpoint and key live in .mini/provider.json.
 const SETTINGS_UI = [
   ['maxSteps', '单轮步数上限'],
   ['maxWallMin', '单轮墙钟（分钟）'],
@@ -56,7 +110,7 @@ function parseSetting(key, raw) {
 }
 
 const timeOf = (ts) => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); };
-// 会话文件里 tool_calls 的 arguments 是原始 JSON 字符串，取摘要前先解一次，解不开就当没有
+// tool_calls arguments are raw JSON strings; parse before summarizing.
 const argsOf = (raw) => {
   try {
     return JSON.parse(raw || '{}');
@@ -88,7 +142,7 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   const rl = readline.createInterface({ input, output: out, prompt: '', historySize: 500 });
   const rounds = () => roundsOf(agent.session.events).filter((r) => r.some((e) => e.type === 'user'));
 
-  // 加载动画：只擦自己那一行；非 TTY 或用户在打字时不动屏幕
+  // Spinner: redraw only its own line; skip when not a TTY or while typing.
   let spinT = null, spinF = 0, spinOn = false, spinDirty = false;
   const spinClear = () => {
     if (spinT) { clearInterval(spinT); spinT = null; }
@@ -111,7 +165,8 @@ export async function startRepl({ input = process.stdin, output = process.stdout
     },
   };
 
-  // 动态输出都走这里：动画先让位；用户正在打字时，输出完再把输入行画回最下面
+  // All dynamic output goes through here: yield the spinner first, then restore
+  // the input line when the user is typing.
   const write = (text) => {
     spin.clear();
     const typing = Boolean(rl.line);
@@ -149,7 +204,7 @@ export async function startRepl({ input = process.stdin, output = process.stdout
     if (lines.length > 3) write(chalk.dim('  │   … 还有 ' + (lines.length - 3) + ' 行\n'));
   });
   agent.on('notice', (m) => { spin.stop(); write(chalk.yellow('  ' + m + '\n')); });
-  // 「需要确认」档位：停下来问一句，回答走同一个输入行，不当成新消息
+  // confirm mode: ask on the same input line; the answer is not a new message.
   agent.on('approve', (info) => {
     spin.stop();
     awaiting = info;
@@ -163,8 +218,9 @@ export async function startRepl({ input = process.stdin, output = process.stdout
     }
   });
   agent.on('end', ({ done, summary, limited, auto, memory }) => {
+    awaiting = null;
     spin.stop();
-    // 一轮结束给一行账：几步、多久。省得为了看耗时往上翻
+    // One summary line per run: steps and elapsed time.
     const sec = Math.max(0, Math.round((Date.now() - (state.runStart || Date.now())) / 1000));
     const took = sec < 60 ? sec + 's' : Math.floor(sec / 60) + 'm ' + (sec % 60) + 's';
     const tally = chalk.dim(' · ' + (state.steps ? state.steps + ' 步 · ' : '') + took);
@@ -185,8 +241,8 @@ export async function startRepl({ input = process.stdin, output = process.stdout
     else if (memory && memory.skipped) write(chalk.dim('    记忆已记过这 ' + memory.skipped + ' 条，没重复写\n'));
     write('\n');
   });
-  agent.on('aborted', () => { spin.stop(); renderer.reset(); write(chalk.yellow('  已中断\n')); });
-  agent.on('error', (err) => { spin.stop(); renderer.reset(); write(chalk.red('  出错：' + err.message + '\n')); });
+  agent.on('aborted', () => { awaiting = null; spin.stop(); renderer.reset(); write(chalk.yellow('  已中断\n')); });
+  agent.on('error', (err) => { awaiting = null; spin.stop(); renderer.reset(); write(chalk.red('  出错：' + err.message + '\n')); });
 
   // ── 命令 ────────────────────────────────────────────────────
   const listSessions = async () => (await agent.listSessions()).map((s, i) => ({ ...s, index: i + 1 }));
@@ -375,12 +431,12 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   rl.on('close', () => shutdown());
 
   // ── 启动 ────────────────────────────────────────────────────
-  // 路径都相对启动目录显示：原本一行一个绝对路径，前面一截每次都一样，白占宽度
+  // Display paths relative to the launch directory.
   const rel = (p) => {
     const s = String(p || '');
     return s.startsWith(cwd + path.sep) ? s.slice(cwd.length + 1) : s;
   };
-  out.write('\n' + chalk.bold.cyan('  mini agent') + '   ' + chalk.cyan(config.model) + '\n');
+  out.write('\n' + chalk.bold.cyan('  bareloop') + '   ' + chalk.cyan(config.model) + '\n');
   out.write(chalk.dim('  ' + '─'.repeat(46)) + '\n');
   out.write(chalk.dim('  目录  ') + rel(today.dir) + '\n');
   out.write(chalk.dim('  笔记  ') + rel(agent.notebookFile || path.join(cwd, 'notebook')) + '\n');
@@ -395,4 +451,15 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   out.write(chalk.dim('  命令  ') + COMMANDS.join(' ') + chalk.dim(' · Ctrl+C 中断') + '\n\n');
   rl.setPrompt(promptText());
   rl.prompt();
+}
+
+// ── src/index.js ──
+const setup = await runSetup();
+if (!setup.ok) {
+  process.exitCode = 1;
+} else {
+  startRepl().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
 }

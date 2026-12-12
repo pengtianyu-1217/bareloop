@@ -2,12 +2,13 @@ import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Agent } from '../mini/agent.js';
-import { appendEntries, readIndex, isDuplicate, normalizeFact, indexEntries } from '../mini/memory.js';
-import { buildMessages, foldPoint, repair, estimateTokens } from '../mini/session.js';
-import { toolDefinitions } from '../mini/tools.js';
-import { compress, compressNote } from '../mini/filter.js';
-import { IS_WIN } from '../mini/platform.js';
+import { Agent, sessionDay } from '../src/agent.js';
+import { appendEntries, readIndex, isDuplicate, normalizeFact, indexEntries } from '../src/model.js';
+import { buildMessages, foldPoint, repair, estimateTokens, SessionStore, isSessionId } from '../src/model.js';
+import { INFORMATIONAL_TOOLS, PARALLEL_TOOLS, SOURCE_WRITING_TOOLS } from '../src/agent.js';
+import { toolDefinitions, extractDocument } from '../src/tools.js';
+import { compress, compressNote } from '../src/model.js';
+import { IS_WIN } from '../src/config.js';
 
 // 自检在两个平台都跑：命令按平台给出；PowerShell 语法喂给 bash 会失败
 const BIG_CMD = IS_WIN
@@ -268,6 +269,212 @@ assert.strictEqual(jw3.ok, false, '不给 id 应当拒绝');
 const jw4 = await a.execute('job', { action: 'wait', id: '没有这个任务', timeout: 5 });
 assert.strictEqual(jw4.ok, false, '找不到任务应当说清楚');
 ok('job wait 缺 id / 找不到任务都直接说清，不干等');
+
+// ── 10. 主循环收尾：失败的写不算产物、只读不催落盘 ────────────
+// 覆写全局 fetch 按脚本回放 SSE，就能在自检里真的跑 a.run()
+const cRealFetch = globalThis.fetch;
+let cScript = [];
+const cBodies = [];
+function cSse(chunks) {
+  const payload = chunks.map((c) => 'data: ' + JSON.stringify(c) + '\n\n').join('') + 'data: [DONE]\n\n';
+  const bytes = new TextEncoder().encode(payload);
+  let sent = false;
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'text/event-stream' : null) },
+    body: {
+      getReader: () => ({
+        read: async () => {
+          if (sent) return { done: true, value: undefined };
+          sent = true;
+          return { done: false, value: bytes };
+        },
+      }),
+    },
+  };
+}
+function cFrames(step) {
+  const tail = [{ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }];
+  if (step.text != null) return [{ choices: [{ delta: { content: step.text } }] }, ...tail];
+  const call = { index: 0, id: 'call_1', type: 'function', function: { name: step.tool, arguments: JSON.stringify(step.args || {}) } };
+  return [{ choices: [{ delta: { tool_calls: [call] } }] }, ...tail];
+}
+globalThis.fetch = async (url, init) => {
+  cBodies.push(JSON.parse(init.body));
+  return cSse(cFrames(cScript.shift() || { text: '（脚本用完了）' }));
+};
+const cWatch = (agent) => {
+  const seen = { end: [], notice: [] };
+  agent.on('end', (e) => seen.end.push(e));
+  agent.on('notice', (t) => seen.notice.push(String(t)));
+  return seen;
+};
+
+const lag = mk();
+await lag.init();
+cScript = [{ tool: 'edit_file', args: { path: path.join(lag.workDir, 'nope.txt'), old: 'a', new: 'b' } }, { text: '改好了' }];
+const cw1 = cWatch(lag);
+await lag.run('把 nope.txt 改掉');
+assert.ok(cw1.end.length, '应当有结束事件');
+assert.strictEqual(cw1.end.at(-1).done, false, '失败的 edit 不该把整轮标成完成');
+ok('写文件失败不算产物：整轮不判完成');
+
+const rag = mk();
+await rag.init();
+const cSrc = path.join(rag.workDir, 'src.txt');
+await fs.writeFile(cSrc, 'hello\n', 'utf8');
+cScript = [{ tool: 'read_file', args: { path: cSrc } }, { text: '内容是 hello' }];
+cBodies.length = 0;
+const cw2 = cWatch(rag);
+await rag.run('读一下 src.txt，告诉我内容');
+assert.strictEqual(cBodies.length, 2, '只读一轮不该被追加提醒，实际调用模型 ' + cBodies.length + ' 次');
+assert.strictEqual(cw2.notice.filter((t) => t.includes('动过磁盘')).length, 0, '只读一轮不该催落盘');
+ok('只读的一轮不催落盘，也不写文件');
+
+const sag = mk();
+await sag.init();
+const cListDir = async (agent) => (await fs.readdir(agent.workDir, { withFileTypes: true })).map((d) => d.name).sort().join(',');
+const cFilesBefore = await cListDir(sag);
+cScript = [{ tool: 'shell', args: { command: 'echo hi' } }, { text: '输出是 hi' }];
+const cw3 = cWatch(sag);
+await sag.run('跑一下 echo hi');
+assert.strictEqual(cw3.notice.filter((t) => t.includes('动过磁盘')).length, 1, '动过磁盘但没产物：应当只提醒一次');
+assert.strictEqual(await cListDir(sag), cFilesBefore, '提醒之后不该凭空多出文件');
+assert.strictEqual(cw3.end.at(-1).done, false);
+ok('动过磁盘但没产物：只提醒一次，允许直接给结论');
+
+const wag = mk();
+await wag.init();
+cScript = [{ tool: 'write_file', args: { path: 'out.txt', content: 'x' } }, { text: '写好了' }];
+const cw4 = cWatch(wag);
+await wag.run('把 x 写进 out.txt');
+assert.strictEqual(cw4.end.at(-1).done, true, '成功的写入应当判完成');
+ok('写成功仍判完成（回归保护）');
+
+const cag = mk();
+await cag.init();
+for (let i = 0; i < 20; i++) {
+  await cag.session.append({ type: 'user', content: '问题' + i });
+  await cag.session.append({ type: 'assistant', message: { role: 'assistant', content: '回答' + i + '：' + 'x'.repeat(2000) } });
+}
+cag.keepRounds = 8;
+cBodies.length = 0;
+cScript = Array.from({ length: 6 }, (_, i) => ({ text: '摘要' + i }));
+const cCr = await cag.compact();
+assert.ok(cCr.compacted, '长历史应当折得动：' + (cCr.reason || ''));
+const cSummaries = cag.session.events.filter((e) => e.type === 'summary');
+assert.ok(cSummaries.length >= 2, '超过一块时应分块折，实际 ' + cSummaries.length + ' 段');
+for (let i = 1; i < cSummaries.length; i++) assert.ok(cSummaries[i].from > cSummaries[i - 1].from, '锚点必须逐块前移');
+const cPrompts = cBodies.map((b) => JSON.stringify(b.messages)).join('\n');
+assert.ok(!cPrompts.includes('更早的内容已省略'), '不许再切掉头部');
+assert.ok(cPrompts.includes('问题0'), '最早那段也必须进过摘要，不能被静默丢掉');
+const cKeep = buildMessages(cag.session.events, { keepRounds: 8 });
+assert.ok(JSON.stringify(cKeep.messages).includes('问题19'), '当前这一轮必须还在');
+ok('压缩分块折：锚点逐块前移，最早那段也进了摘要');
+
+const dag = mk();
+await dag.init();
+assert.strictEqual(path.basename(path.dirname(dag.workDir)), sessionDay(dag.session.id), '目录日期段应当取会话创建日');
+const cOldId = '2026-12-11T02-00-00-000Z';
+dag.session.id = cOldId;
+await dag.prepare();
+assert.strictEqual(path.basename(path.dirname(dag.workDir)), sessionDay(cOldId), '恢复旧会话时目录不跟着今天走');
+ok('会话目录锚在创建日：跨午夜或恢复旧会话都不会换目录');
+
+const fag = mk();
+await fag.init();
+await fag.execute('notebook_append', { content: '- 一条笔记' });
+const cFirstId = fag.session.id;
+await fag.startNew();
+assert.strictEqual(fag.notebookExists, false, '新会话的笔记本不可能已存在');
+const cRr = await fag.resume(cFirstId);
+assert.ok(cRr.ok, '恢复应成功：' + (cRr.reason || ''));
+assert.strictEqual(fag.notebookExists, true, 'resume 之后要按新会话重算笔记本状态');
+await fag.newSession();
+assert.strictEqual(fag.notebookExists, false, 'newSession 之后笔记本不可能已存在');
+ok('resume / newSession 都重算了笔记本状态');
+
+globalThis.fetch = cRealFetch;
+
+// ── 11. 会话安全与并发、工具分类、文档类型 ─────────────────────
+const guard = new SessionStore(dirs.miniDir);
+assert.ok(!isSessionId('../escape') && !isSessionId('a/../../b'), '非法 id 不应通过校验');
+await assert.rejects(() => guard.open('../escape'), /不合法/, 'open 必须拒绝路径穿越');
+ok('会话 open 拒绝非法 id（路径穿越）');
+
+await guard.init();
+const guardId = guard.id;
+await Promise.all(Array.from({ length: 20 }, (_, i) => guard.append({ type: 'user', content: '并发 ' + i })));
+const guardRaw = await fs.readFile(path.join(dirs.miniDir, 'sessions', guardId + '.jsonl'), 'utf8');
+const guardLines = guardRaw.trim().split('\n');
+assert.ok(guardLines.length >= 21, '并发 append 不能丢事件，实际 ' + guardLines.length + ' 行');
+for (const line of guardLines) JSON.parse(line);
+ok('并发 append 串行化：JSONL 不交错、事件不丢');
+
+assert.ok(INFORMATIONAL_TOOLS.has('read_file'), 'read_file 属于只读信息工具');
+assert.ok(!INFORMATIONAL_TOOLS.has('web_search'), 'web_search 会写来源库，不算只读');
+assert.ok(SOURCE_WRITING_TOOLS.has('web_search') && PARALLEL_TOOLS.has('web_search'), '来源写入工具仍允许并行');
+assert.ok(PARALLEL_TOOLS.has('fetch_url') && !INFORMATIONAL_TOOLS.has('fetch_url'), 'fetch_url 分类一致');
+ok('工具分类：来源写入不算只读，但保留并行');
+
+const abortAsk = new AbortController();
+const pendingAsk = a.askApproval({ id: 'selfcheck-approval', name: 'shell', args: {} }, abortAsk.signal);
+abortAsk.abort();
+assert.strictEqual(await pendingAsk, false, '中断必须按拒绝处理');
+assert.strictEqual(a.pendingApprovals().length, 0, '中断后不能留下待审批');
+ok('审批中断按拒绝处理并清空待审批状态');
+
+const noteFile = path.join(base, 'note.txt');
+await fs.writeFile(noteFile, 'hello', 'utf8');
+const noteDoc = await extractDocument(noteFile);
+assert.strictEqual(noteDoc.text, 'hello');
+const junkFile = path.join(base, 'junk.bin');
+await fs.writeFile(junkFile, Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]));
+await assert.rejects(() => extractDocument(junkFile), /还不支持这个格式/, '未知二进制格式要明确拒绝');
+ok('read_doc：文本照读，未知扩展名明确报不支持');
+
+// ── 12. 文件工具：读、写、改、grep、glob ──────────────────────
+const filesAgent = mk();
+await filesAgent.init();
+const fileDir = filesAgent.workDir;
+await fs.writeFile(path.join(fileDir, 'a.txt'), 'alpha\nbeta\n', 'utf8');
+await fs.writeFile(path.join(fileDir, 'b.js'), 'const beta = 1;\n', 'utf8');
+const readBack = await filesAgent.execute('read_file', { path: 'a.txt' }, { workDir: fileDir });
+assert.ok(readBack.ok && readBack.text.includes('1│alpha'), 'read_file 应带行号：' + readBack.text);
+const grepped = await filesAgent.execute('grep', { pattern: 'beta', path: fileDir }, { workDir: fileDir });
+assert.ok(grepped.ok && grepped.text.includes('a.txt:2') && grepped.text.includes('b.js:1'), 'grep 应返回 文件:行号: 内容：' + grepped.text);
+const globbed = await filesAgent.execute('glob', { pattern: '*.js', path: fileDir }, { workDir: fileDir });
+assert.ok(globbed.ok && globbed.text.includes('b.js'), 'glob 应列出匹配文件：' + globbed.text);
+const wrote = await filesAgent.execute('write_file', { path: 'c.md', content: '# title' }, { workDir: fileDir });
+assert.ok(wrote.ok);
+const edited = await filesAgent.execute('edit_file', { path: 'c.md', old: '# title', new: '# changed' }, { workDir: fileDir });
+assert.ok(edited.ok, 'edit_file 应成功：' + edited.text);
+assert.ok((await fs.readFile(path.join(fileDir, 'c.md'), 'utf8')).includes('# changed'));
+ok('read_file / grep / glob / write_file / edit_file 正常');
+
+// ── 13. web_search 处理器与来源库写入 ──────────────────────────
+const webRealFetch = globalThis.fetch;
+const rss =
+  '<?xml version="1.0"?><rss><channel><item><title>Selfcheck Result</title><link>https://example.com/selfcheck</link><description>hello</description><pubDate>Tue, 01 Jan 2030 00:00:00 GMT</pubDate></item></channel></rss>';
+globalThis.fetch = async () => ({
+  ok: true,
+  status: 200,
+  headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'application/rss+xml' : null) },
+  text: async () => rss,
+});
+try {
+  const webQuery = 'selfcheck-' + Date.now();
+  const webResult = await a.execute('web_search', { query: webQuery }, { workDir: a.workDir, runId: 'selfcheck-web' });
+  assert.ok(webResult.ok, 'web_search 应成功：' + webResult.text);
+  assert.ok(webResult.text.includes('s1'), '索引卡应带稳定编号：' + webResult.text.slice(0, 120));
+  const sourcesFile = path.join(a.workDir, 'sources', 'index.json');
+  const store = JSON.parse(await fs.readFile(sourcesFile, 'utf8'));
+  assert.strictEqual(store.items.s1.url, 'https://example.com/selfcheck', '来源应写入 index.json');
+  ok('web_search 写入来源库并返回稳定编号');
+} finally {
+  globalThis.fetch = webRealFetch;
+}
 
 await fs.rm(base, { recursive: true, force: true });
 console.log('\n全部通过');

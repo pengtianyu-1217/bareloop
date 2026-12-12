@@ -291,7 +291,7 @@ export class SessionStore {
   }
 
   /** Open the previous session, or create a new one. Migrates legacy archives once. */
-  async init() {
+  async init({ model, provider } = {}) {
     await fs.mkdir(this.dir, { recursive: true });
     const legacy = await migrateLegacy(this);
     const id = (await readText(this.currentFile)).trim();
@@ -299,12 +299,12 @@ export class SessionStore {
       await this.open(id);
       return { restored: true, id, title: this.title(), count: this.events.length, legacy };
     }
-    await this.create({});
+    await this.create({ model, provider });
     return { restored: false, id: this.id, title: '', count: 0, legacy };
   }
 
   /** `workDir` is an optional per-session directory chosen by the user. */
-  async create({ model, cwd, workDir }) {
+  async create({ model, provider, cwd, workDir }) {
     await fs.mkdir(this.dir, { recursive: true });
     const base = newSessionId();
     const meta = {
@@ -312,6 +312,7 @@ export class SessionStore {
       id: base,
       title: '',
       model: model || '',
+      provider: provider || '',
       cwd: cwd || '',
       workDir: workDir ? String(workDir) : '',
       createdAt: new Date().toISOString(),

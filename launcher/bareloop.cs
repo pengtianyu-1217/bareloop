@@ -54,7 +54,7 @@ class Program
         if (node == null)
             return Fail("没找到 node。装一个 LTS：winget install OpenJS.NodeJS.LTS\n装完重开一个窗口再试。", false);
 
-        // 没有 .mini\\provider.json 就先问一遍：脚本自己判断有没有配好，配好了立刻返回。
+        // 没有 .mini\\models.json 就先问一遍：脚本自己判断有没有配好，配好了立刻返回。
         // bareloop setup 是强制重问。问答就在这个窗口里，双击的人不用去配环境变量。
         int setupCode = RunSetup(node, here, workDir, setup);
         // 双击起的时候窗口会跟着进程关掉：问答没填对时先停住，让人看到那句提示
@@ -116,8 +116,8 @@ class Program
         Console.WriteLine("  bareloop --dir D:\\x  指定工作目录，产物和会话都生成在那里");
         Console.WriteLine("  bareloop --help       这份说明");
         Console.WriteLine();
-        Console.WriteLine("  启动会先看 .mini\\provider.json：没有就问服务地址、密钥、模型名，写完不再问。");
-        Console.WriteLine("  也可以不用问答，设环境变量 MINI_BASE_URL / MINI_API_KEY / MINI_MODEL。");
+        Console.WriteLine("  启动会先看 .mini\\models.json：没有就问服务地址、密钥、模型名，写完不再问。");
+        Console.WriteLine("  也可以不用问答，设环境变量 MINI_BASE_URL / MINI_API_KEY / MINI_MODEL；本地服务密钥可留空。");
         Console.WriteLine();
     }
 

@@ -334,6 +334,24 @@
   .swatch { width: 24px; height: 24px; border-radius: 50%; border: 2px solid var(--card); box-shadow: 0 0 0 1px var(--rule); cursor: pointer; padding: 0; }
   .swatch.on { box-shadow: 0 0 0 2px var(--ink); }
   .cfg-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .cfg-inline { display: flex; gap: 6px; }
+  .cfg-inline select { flex: 1; min-width: 0; }
+  .cfg-inline .ghost { flex: none; }
+  .cfg-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .cfg-actions .ghost { padding: 5px 10px; font-size: 11px; }
+  .cfg-actions .danger { color: var(--bad); }
+  .cfg-models { display: flex; flex-direction: column; gap: 2px; }
+  .cfg-model {
+    display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px;
+    background: none; border: none; border-radius: 7px; cursor: pointer; text-align: left;
+    font-family: var(--font-mono); font-size: 12px; color: var(--muted);
+  }
+  .cfg-model:hover { background: var(--wash-1); color: var(--ink); }
+  .cfg-model .cm-on { flex: none; width: 8px; color: var(--accent); }
+  .cfg-model .cm-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cfg-model .cm-meta { flex: none; font-size: 10.5px; color: var(--soft); }
+  .cfg-model-form { display: flex; flex-direction: column; gap: 9px; padding: 10px; background: var(--paper); border: 1px solid var(--rule); border-radius: 9px; }
+  .mm-head { padding: 7px 9px 3px; font-family: var(--font-mono); font-size: 10px; color: var(--soft); }
   .set-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
   #set-save { border-color: var(--accent-line); color: var(--accent); }
   .env-note { font-family: var(--font-mono); font-size: 10px; color: var(--soft); line-height: 1.6; }
@@ -547,14 +565,43 @@
     </section>
 
     <section class="set-sec" data-tab="model">
+      <label class="cfg-row"><span>服务商</span>
+        <div class="cfg-inline">
+          <select id="cfg-provider"></select>
+          <button id="cfg-provider-new" class="ghost" type="button">新增</button>
+        </div>
+      </label>
+      <label class="cfg-row"><span>名称</span><input id="cfg-pname" type="text" spellcheck="false" maxlength="60"></label>
       <label class="cfg-row"><span>地址</span><input id="cfg-base" type="text" spellcheck="false" autocapitalize="off" placeholder="https://api.example.com/v1"></label>
       <label class="cfg-row"><span>密钥（留空沿用已存的）</span><input id="cfg-key" type="password" spellcheck="false" autocapitalize="off"></label>
-      <label class="cfg-row"><span>模型</span><input id="cfg-model" type="text" spellcheck="false" autocapitalize="off"></label>
-      <div class="cfg-note">单价 · 元/百万 token，用来折算上下文花费（选填）</div>
-      <div class="cfg-prices">
-        <label class="cfg-row"><span>输入</span><input id="cfg-in" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
-        <label class="cfg-row"><span>缓存命中</span><input id="cfg-cached" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
-        <label class="cfg-row"><span>输出</span><input id="cfg-out" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
+      <div class="cfg-actions">
+        <button id="cfg-test" class="ghost" type="button">测试连接</button>
+        <button id="cfg-fetch" class="ghost" type="button">拉取模型</button>
+        <button id="cfg-provider-save" class="ghost" type="button">保存服务商</button>
+        <button id="cfg-provider-del" class="ghost danger" type="button">删除</button>
+      </div>
+      <div class="cfg-note" id="cfg-provider-note"></div>
+      <div class="cfg-sep"></div>
+      <div class="cfg-row"><span>模型</span><div class="cfg-models" id="cfg-model-list"></div></div>
+      <div class="cfg-actions"><button id="cfg-model-new" class="ghost" type="button">添加模型</button></div>
+      <div class="cfg-model-form" id="cfg-model-form" hidden>
+        <label class="cfg-row"><span>模型 id</span><input id="cfg-model" type="text" spellcheck="false" autocapitalize="off"></label>
+        <div class="cfg-grid">
+          <label class="cfg-row"><span>上下文窗口（token）</span><input id="cfg-context" type="number" min="0" step="1000" inputmode="numeric" placeholder="未知"></label>
+          <label class="cfg-row"><span>最大输出（token）</span><input id="cfg-output" type="number" min="0" step="1000" inputmode="numeric" placeholder="未知"></label>
+        </div>
+        <label class="cfg-row"><span>支持工具调用</span><select id="cfg-toolcall"><option value="on">是</option><option value="off">否</option></select></label>
+        <div class="cfg-note">单价 · 元/百万 token，用来折算花费（选填，三项一起填）</div>
+        <div class="cfg-prices">
+          <label class="cfg-row"><span>输入</span><input id="cfg-in" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
+          <label class="cfg-row"><span>缓存命中</span><input id="cfg-cached" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
+          <label class="cfg-row"><span>输出</span><input id="cfg-out" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
+        </div>
+        <div class="cfg-actions">
+          <button id="cfg-model-save" class="ghost" type="button">保存模型</button>
+          <button id="cfg-model-del" class="ghost danger" type="button">删除模型</button>
+          <button id="cfg-model-cancel" class="ghost" type="button">取消</button>
+        </div>
       </div>
     </section>
 
@@ -688,8 +735,10 @@
   var currentId = '';
   var currentTitle = '';
   var currentModel = '';
+  var currentProvider = '';
   var sessionData = [];
   var models = [];
+  var catalogState = { current: null, providers: [] };
   var confirmId = '';
   var renamingId = '';
 
@@ -1107,8 +1156,9 @@
     }
     if (s.model) {
       currentModel = s.model;
+      currentProvider = s.provider || '';
       modelEl.textContent = s.model;
-      modelBtn.title = '当前模型 ' + s.model + ' · 点击切换';
+      modelBtn.title = '当前模型 ' + (s.providerName ? s.providerName + ' · ' : '') + s.model + ' · 点击切换';
     }
     whereEl.textContent = s.day || '';
     if (s.usage) renderUsage(s.usage);
@@ -1269,10 +1319,6 @@
       case 'model':
         if (m.state) applyState(m.state);
         addNotice('已切换到模型 ' + m.model);
-        break;
-      case 'provider':
-        if (m.state) applyState(m.state);
-        loadModels();
         break;
       case 'settings':
         if (m.settings) {
@@ -1725,7 +1771,7 @@
 
   // ── 模型菜单 ──────────────────────────────────────────────
   function loadModels() {
-    return api('/api/models').then(function (r) {
+    return api('/api/catalog').then(function (r) {
       if (!r.ok) {
         modelList.innerHTML = '';
         var why = node('div', 'mm-empty');
@@ -1733,39 +1779,66 @@
         modelList.appendChild(why);
         return;
       }
-      models = r.data.list || [];
-      if (r.data.current) { currentModel = r.data.current; modelEl.textContent = currentModel; }
+      catalogState = r.data.catalog || { current: null, providers: [] };
+      models = [];
+      catalogState.providers.forEach(function (p) {
+        p.models.forEach(function (m) {
+          models.push({ name: m.name, provider: p.id, providerName: p.name, toolCall: m.toolCall });
+        });
+      });
+      if (!currentModel && catalogState.current) {
+        currentModel = catalogState.current.model;
+        currentProvider = catalogState.current.provider;
+        modelEl.textContent = currentModel;
+      }
       renderModels();
     });
   }
 
+  function isCurrent(providerId, name) {
+    if (!currentModel || currentModel !== name) return false;
+    return !currentProvider || currentProvider === providerId;
+  }
+
   function renderModels() {
     var q = modelSearch.value.trim().toLowerCase();
-    var list = models.filter(function (m) { return !q || m.name.toLowerCase().indexOf(q) >= 0; });
     modelList.innerHTML = '';
-    if (!list.length) {
+    var groups = [];
+    catalogState.providers.forEach(function (p) {
+      var list = p.models.filter(function (m) {
+        return !q || m.name.toLowerCase().indexOf(q) >= 0 || p.name.toLowerCase().indexOf(q) >= 0;
+      });
+      if (list.length) groups.push({ provider: p, list: list });
+    });
+    if (!groups.length) {
       modelList.innerHTML = '<div class="mm-empty">' + (q ? '没有匹配的模型' : '没有可用模型') + '</div>';
       return;
     }
-    list.forEach(function (m) {
-      var row = node('button', 'mm-item' + (m.name === currentModel ? ' on' : ''));
-      row.type = 'button';
-      row.title = m.name + (m.toolCall === false ? '（不支持工具调用）' : '');
-      var nm = node('span', 'mm-name');
-      nm.textContent = m.name;
-      row.appendChild(nm);
-      if (m.toolCall === false) {
-        var tag = node('span', 'mm-tag');
-        tag.textContent = '无工具';
-        row.appendChild(tag);
-      }
-      if (m.name === currentModel) {
-        var ck = node('span', 'mm-check');
-        ck.textContent = '✓';
-        row.appendChild(ck);
-      }
-      row.addEventListener('click', function () { switchModel(m.name); });
-      modelList.appendChild(row);
+    groups.forEach(function (g) {
+      var head = node('div', 'mm-head');
+      head.textContent = g.provider.name;
+      modelList.appendChild(head);
+      g.list.forEach(function (m) {
+        var on = isCurrent(g.provider.id, m.name);
+        var row = node('button', 'mm-item' + (on ? ' on' : ''));
+        row.type = 'button';
+        row.title = m.name + (m.toolCall === false ? '（不支持工具调用）' : '');
+        var nm = node('span', 'mm-name');
+        nm.textContent = m.name;
+        row.appendChild(nm);
+        if (m.toolCall === false) {
+          var tag = node('span', 'mm-tag');
+          tag.textContent = '无工具';
+          row.appendChild(tag);
+        }
+        if (on) {
+          var ck = node('span', 'mm-check');
+          ck.textContent = '✓';
+          row.appendChild(ck);
+        }
+        row.addEventListener('click', function () { switchModel(m.name, g.provider.id); });
+        modelList.appendChild(row);
+      });
     });
   }
 
@@ -1788,12 +1861,14 @@
   }
   function closeMenu() { modelMenu.hidden = true; }
 
-  function switchModel(name) {
-    if (name === currentModel) { closeMenu(); return; }
-    api('/api/model', { model: name }).then(function (r) {
+  function switchModel(name, providerId) {
+    if (isCurrent(providerId, name)) { closeMenu(); return; }
+    api('/api/model', { model: name, provider: providerId }).then(function (r) {
       closeMenu();
       if (!r.ok) { addNotice('切换模型失败：' + (r.data.error || '未知原因'), true); return; }
       if (r.data.state) applyState(r.data.state);
+      currentProvider = providerId || currentProvider;
+      loadModels();
     });
   }
   modelBtn.addEventListener('click', function () { if (modelMenu.hidden) openMenu(); else closeMenu(); });
@@ -1804,10 +1879,16 @@
     closeMenu();
   });
 
-  // ── 设置：外观 / 模型服务 / 审批 / 运行 / 存储 ────────────
-  var cfgBase = $('cfg-base'), cfgKey = $('cfg-key'), cfgModel = $('cfg-model');
+  // ── 设置：外观 / 模型 / 审批 / 运行 / 存储 ────────────────
+  var cfgProvider = $('cfg-provider'), cfgPname = $('cfg-pname');
+  var cfgBase = $('cfg-base'), cfgKey = $('cfg-key');
+  var cfgModelList = $('cfg-model-list'), cfgModelForm = $('cfg-model-form');
+  var cfgModel = $('cfg-model'), cfgContext = $('cfg-context'), cfgOutput = $('cfg-output');
+  var cfgToolCall = $('cfg-toolcall'), cfgProviderNote = $('cfg-provider-note');
   var cfgIn = $('cfg-in'), cfgCached = $('cfg-cached'), cfgOut = $('cfg-out');
   var cfgApproval = $('cfg-approval');
+  var editingProvider = '';
+  var editingModel = '';
 
   // Accent presets provide a darker light-theme value and a brighter dark-theme value.
   var ACCENTS = {
@@ -2011,26 +2092,104 @@
     });
   }
 
-  function loadPricing() {
-    api('/api/pricing').then(function (r) {
-      if (!r.ok) return;
-      var p = r.data.price;
-      cfgIn.value = p ? p.in : '';
-      cfgCached.value = p ? p.cached : '';
-      cfgOut.value = p ? p.out : '';
-      pricingState = { in: cfgIn.value.trim(), cached: cfgCached.value.trim(), out: cfgOut.value.trim() };
+  function providerOf(id) {
+    return catalogState.providers.filter(function (p) { return p.id === id; })[0] || null;
+  }
+
+  function fmtTokens(n) {
+    n = Number(n) || 0;
+    return n >= 1000 ? Math.round(n / 1000) + 'k' : String(n);
+  }
+
+  function fillProviderForm() {
+    var p = providerOf(editingProvider);
+    cfgPname.value = p ? p.name : '';
+    cfgBase.value = p ? p.baseURL : '';
+    cfgKey.value = '';
+    cfgKey.placeholder = p && p.key ? p.key : 'sk-...，本地服务可留空';
+    $('cfg-provider-del').disabled = !p;
+    cfgModelForm.hidden = true;
+    editingModel = '';
+    cfgProviderNote.textContent = p
+      ? p.models.length + ' 个模型' + (currentProvider === p.id ? ' · 正在用' : '')
+      : '填完点「保存服务商」，再添加模型';
+  }
+
+  function renderProviderModels() {
+    var p = providerOf(editingProvider);
+    cfgModelList.innerHTML = '';
+    if (!p) return;
+    if (!p.models.length) {
+      var empty = node('div', 'cfg-note');
+      empty.textContent = '还没有模型。点「添加模型」，或先保存服务商再「拉取模型」。';
+      cfgModelList.appendChild(empty);
+      return;
+    }
+    p.models.forEach(function (m) {
+      var row = node('button', 'cfg-model');
+      row.type = 'button';
+      var dot = node('span', 'cm-on');
+      dot.textContent = isCurrent(p.id, m.name) ? '●' : '';
+      var nm = node('span', 'cm-name');
+      nm.textContent = m.name;
+      var bits = [];
+      if (m.context) bits.push(fmtTokens(m.context) + ' 窗口');
+      if (m.output) bits.push(fmtTokens(m.output) + ' 输出');
+      if (m.price) bits.push('¥' + m.price.in + '/' + m.price.cached + '/' + m.price.out);
+      if (m.toolCall === false) bits.push('无工具');
+      var meta = node('span', 'cm-meta');
+      meta.textContent = bits.join(' · ');
+      row.appendChild(dot);
+      row.appendChild(nm);
+      row.appendChild(meta);
+      row.addEventListener('click', function () { editModel(m); });
+      cfgModelList.appendChild(row);
     });
   }
 
-  function loadProvider() {
-    api('/api/provider').then(function (r) {
-      if (!r.ok) { addNotice('读不到服务配置：' + ((r.data && r.data.error) || '未知原因'), true); return; }
-      var i = r.data.info || {};
-      cfgBase.value = i.baseURL || '';
-      cfgModel.value = i.model || '';
-      cfgKey.value = '';
-      cfgKey.placeholder = i.key || '';
-      providerState = { baseURL: cfgBase.value.trim(), model: cfgModel.value.trim() };
+  function renderCatalog() {
+    cfgProvider.innerHTML = '';
+    catalogState.providers.forEach(function (p) {
+      var opt = node('option');
+      opt.value = p.id;
+      opt.textContent = p.name;
+      cfgProvider.appendChild(opt);
+    });
+    if (!catalogState.providers.length) {
+      var none = node('option');
+      none.value = '';
+      none.textContent = '（还没有服务商）';
+      cfgProvider.appendChild(none);
+    }
+    if (!providerOf(editingProvider)) {
+      editingProvider =
+        currentProvider || (catalogState.current ? catalogState.current.provider : '') || (catalogState.providers[0] || {}).id || '';
+    }
+    cfgProvider.value = editingProvider;
+    fillProviderForm();
+    renderProviderModels();
+  }
+
+  function editModel(m) {
+    editingModel = m ? m.name : '';
+    cfgModel.value = m ? m.name : '';
+    cfgContext.value = m && m.context ? m.context : '';
+    cfgOutput.value = m && m.output ? m.output : '';
+    cfgToolCall.value = m && m.toolCall === false ? 'off' : 'on';
+    cfgIn.value = m && m.price ? m.price.in : '';
+    cfgCached.value = m && m.price ? m.price.cached : '';
+    cfgOut.value = m && m.price ? m.price.out : '';
+    cfgModelForm.hidden = false;
+    $('cfg-model-del').hidden = !m;
+    cfgModel.focus();
+  }
+
+  function loadCatalog() {
+    return api('/api/catalog').then(function (r) {
+      if (!r.ok) { cfgProviderNote.textContent = '读不到模型配置：' + ((r.data && r.data.error) || '未知原因'); return; }
+      catalogState = r.data.catalog || { current: null, providers: [] };
+      renderCatalog();
+      loadModels();
     });
   }
 
@@ -2038,12 +2197,11 @@
     closeMenu();
     confirmId = '';
     renamingId = '';
-    setHint.textContent = '外观和审批档位点了就存，其余改完点保存';
+    setHint.textContent = '外观和审批档位点了就存；服务商和模型改完点各自按钮';
     showSetTab(lastSetTab);
     showPanel(setPanel);
     loadSettings();
-    loadProvider();
-    loadPricing();
+    loadCatalog();
   }
 
   function closeSettings() {
@@ -2051,46 +2209,133 @@
     if (panel.hidden && pickPanel.hidden) scrim.hidden = true;
   }
 
+  function providerBody() {
+    var body = { name: cfgPname.value.trim(), baseURL: cfgBase.value.trim() };
+    if (editingProvider) body.id = editingProvider;
+    var key = cfgKey.value.trim();
+    if (key) body.apiKey = key;
+    return body;
+  }
+
+  function afterCatalog(r, note) {
+    catalogState = r.data.catalog || catalogState;
+    cfgKey.value = '';
+    renderCatalog();
+    loadModels();
+    if (note) cfgProviderNote.textContent = note;
+  }
+
+  function saveProviderForm() {
+    var body = providerBody();
+    if (!body.name || !body.baseURL) { cfgProviderNote.textContent = '名称和地址都要填'; return; }
+    var isNew = !editingProvider;
+    cfgProviderNote.textContent = '保存中…';
+    api('/api/providers', body).then(function (r) {
+      if (!r.ok) { cfgProviderNote.textContent = '没存上：' + (r.data.error || '未知原因'); return; }
+      if (isNew) {
+        var list = (r.data.catalog && r.data.catalog.providers) || [];
+        editingProvider = list.length ? list[list.length - 1].id : '';
+      }
+      afterCatalog(r, '服务商已保存');
+    });
+  }
+
+  function testProviderForm() {
+    var body = providerBody();
+    if (!body.baseURL) { cfgProviderNote.textContent = '先填地址'; return; }
+    cfgProviderNote.textContent = '测试中…';
+    api('/api/providers/test', body).then(function (r) {
+      cfgProviderNote.textContent = r.ok
+        ? '连接正常 · ' + r.data.count + ' 个模型 · ' + r.data.ms + 'ms'
+        : '连接失败：' + (r.data.error || '未知原因');
+    });
+  }
+
+  function fetchProviderModels() {
+    if (!editingProvider) { cfgProviderNote.textContent = '先保存服务商，再拉取模型'; return; }
+    var body = providerBody();
+    body.id = editingProvider;
+    cfgProviderNote.textContent = '拉取中…';
+    api('/api/providers/fetch', body).then(function (r) {
+      if (!r.ok) { cfgProviderNote.textContent = '拉取失败：' + (r.data.error || '未知原因'); return; }
+      afterCatalog(r, r.data.added
+        ? '新增 ' + r.data.added + ' 个模型（接口共 ' + r.data.remote + ' 个）'
+        : '没有新模型（接口共 ' + r.data.remote + ' 个）');
+    });
+  }
+
+  function deleteProviderForm() {
+    var p = providerOf(editingProvider);
+    if (!p) return;
+    if (!window.confirm('删除服务商「' + p.name + '」及其 ' + p.models.length + ' 个模型？')) return;
+    api('/api/providers/delete', { id: p.id }).then(function (r) {
+      if (!r.ok) { cfgProviderNote.textContent = '删不掉：' + (r.data.error || '未知原因'); return; }
+      editingProvider = '';
+      afterCatalog(r, '已删除');
+    });
+  }
+
+  function saveModelForm() {
+    if (!editingProvider) { cfgProviderNote.textContent = '先保存服务商'; return; }
+    var pin = cfgIn.value.trim(), pc = cfgCached.value.trim(), po = cfgOut.value.trim();
+    var price = null;
+    if (pin || pc || po) {
+      if (!pin || !pc || !po) { cfgProviderNote.textContent = '单价三项要一起填，或全部留空'; return; }
+      price = { in: pin, cached: pc, out: po };
+    }
+    var model = {
+      name: cfgModel.value.trim(),
+      context: Number(cfgContext.value) || 0,
+      output: Number(cfgOutput.value) || 0,
+      toolCall: cfgToolCall.value !== 'off',
+      price: price,
+    };
+    if (editingModel) model.original = editingModel;
+    if (!model.name) { cfgProviderNote.textContent = '模型 id 不能为空'; return; }
+    cfgProviderNote.textContent = '保存中…';
+    api('/api/providers/models', { provider: editingProvider, model: model }).then(function (r) {
+      if (!r.ok) { cfgProviderNote.textContent = '没存上：' + (r.data.error || '未知原因'); return; }
+      if (r.data.usage) renderUsage(r.data.usage);
+      afterCatalog(r, '模型已保存');
+    });
+  }
+
+  function deleteModelForm() {
+    if (!editingProvider || !editingModel) return;
+    if (!window.confirm('删除模型「' + editingModel + '」？')) return;
+    api('/api/providers/models/delete', { provider: editingProvider, model: editingModel }).then(function (r) {
+      if (!r.ok) { cfgProviderNote.textContent = '删不掉：' + (r.data.error || '未知原因'); return; }
+      afterCatalog(r, '已删除');
+    });
+  }
+
   $('cfg-open').addEventListener('click', openSettings);
   $('settings-btn').addEventListener('click', openSettings);
   $('set-close').addEventListener('click', closeSettings);
 
-  // One Save button covers provider, pricing and runtime settings; only changed values
-  // are submitted in order. Appearance and approval save on change.
-  var providerState = { baseURL: '', model: '' };
-  var pricingState = { in: '', cached: '', out: '' };
+  cfgProvider.addEventListener('change', function () {
+    editingProvider = cfgProvider.value;
+    fillProviderForm();
+    renderProviderModels();
+  });
+  $('cfg-provider-new').addEventListener('click', function () {
+    editingProvider = '';
+    fillProviderForm();
+    renderProviderModels();
+    cfgPname.focus();
+  });
+  $('cfg-provider-save').addEventListener('click', saveProviderForm);
+  $('cfg-provider-del').addEventListener('click', deleteProviderForm);
+  $('cfg-test').addEventListener('click', testProviderForm);
+  $('cfg-fetch').addEventListener('click', fetchProviderModels);
+  $('cfg-model-new').addEventListener('click', function () { editModel(null); });
+  $('cfg-model-save').addEventListener('click', saveModelForm);
+  $('cfg-model-del').addEventListener('click', deleteModelForm);
+  $('cfg-model-cancel').addEventListener('click', fillProviderForm);
 
+  // Only runtime settings use this Save button; provider and model forms save on their own.
   function saveEverything() {
-    var base = cfgBase.value.trim(), key = cfgKey.value.trim(), model = cfgModel.value.trim();
-    var price = { in: cfgIn.value.trim(), cached: cfgCached.value.trim(), out: cfgOut.value.trim() };
     var jobs = [];
-
-    if (key || base !== providerState.baseURL || model !== providerState.model) {
-      jobs.push(function () {
-        return api('/api/provider', { baseURL: base, apiKey: key, model: model }).then(function (r) {
-          if (!r.ok) throw new Error('模型服务 ' + ((r.data && r.data.error) || '未知原因'));
-          cfgKey.value = '';
-          if (r.data.info) {
-            cfgKey.placeholder = r.data.info.key || '';
-            providerState = { baseURL: r.data.info.baseURL || base, model: r.data.info.model || model };
-          }
-          if (r.data.state) applyState(r.data.state);
-          loadModels();
-        });
-      });
-    }
-
-    if (price.in !== pricingState.in || price.cached !== pricingState.cached || price.out !== pricingState.out) {
-      jobs.push(function () {
-        var empty = !price.in && !price.cached && !price.out;
-        return api('/api/pricing', { model: currentModel, price: empty ? null : price }).then(function (r) {
-          if (!r.ok) throw new Error('单价 ' + ((r.data && r.data.error) || '未知原因'));
-          pricingState = price;
-          if (r.data.usage) renderUsage(r.data.usage);
-        });
-      });
-    }
-
     jobs.push(function () {
       var touched = lookTouched;
       return api('/api/settings', currentSettings()).then(function (r) {

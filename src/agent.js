@@ -18,12 +18,13 @@ import {
 } from './model.js';
 import { toolDefinitions, createTools, jobSummary } from './tools.js';
 import {
-  saveModel,
+  findModel,
+  selectModel,
   readApproval,
   saveApproval,
   limits,
   modelInfo,
-  readPricing,
+  pricingTable,
   IS_WIN,
   SHELL_LABEL,
 } from './config.js';
@@ -283,8 +284,8 @@ export function costOf(usage, price) {
 }
 
 export function buildUsageReport({ events, config, miniDir, compactTokens, keepRounds, systemPrompt, estimate }) {
-  const info = modelInfo(config.model, miniDir);
-  const pricing = readPricing(miniDir);
+  const info = modelInfo(config.model, miniDir, config.providerId);
+  const pricing = pricingTable(miniDir);
   const limit = Number(info.context) || 0;
 
   let runStart = -1;
@@ -472,7 +473,8 @@ export class Agent extends EventEmitter {
   /** Start up: create directories, then open or create the current session. */
   async init() {
     await this.ensureDirs();
-    const info = await this.session.init();
+    const info = await this.session.init({ model: this.config.model, provider: this.config.providerId });
+    if (info.restored) await this.restoreModel();
     await this.prepare();
     await this.freezeNotebookState();
     return info;
@@ -482,6 +484,7 @@ export class Agent extends EventEmitter {
   async openSession(id) {
     await this.ensureDirs();
     await this.session.open(id, { touchCurrent: false });
+    await this.restoreModel();
     await this.prepare();
     await this.freezeNotebookState();
     return { id: this.session.id, title: this.session.title(), count: this.session.events.length, dir: this.workDir };
@@ -688,7 +691,7 @@ export class Agent extends EventEmitter {
   /** Create a new session, preparing directories and notebook state. */
   async newSession(workDir) {
     await this.ensureDirs();
-    await this.session.create({ model: this.config.model, cwd: this.cwd, workDir });
+    await this.session.create({ model: this.config.model, provider: this.config.providerId, cwd: this.cwd, workDir });
     await this.prepare();
     await this.freezeNotebookState();
   }
@@ -697,14 +700,46 @@ export class Agent extends EventEmitter {
     return this.session.list();
   }
 
-  /** Switch model; takes effect on the next call and is remembered. */
-  async setModel(model) {
+  /** Apply the model recorded by a restored session when it still exists. */
+  async restoreModel() {
+    if (this.config.source === 'env') return;
+    let providerId = '';
+    let model = '';
+    for (let i = this.session.events.length - 1; i >= 0; i--) {
+      const ev = this.session.events[i];
+      if (ev.type === 'model') {
+        providerId = String(ev.provider || '');
+        model = String(ev.model || '');
+        break;
+      }
+    }
+    if (!model) model = String(this.session.meta?.model || '').trim();
+    if (!model) return;
+    let hit = findModel(this.session.miniDir, model, providerId);
+    if (!hit.ok && providerId) hit = findModel(this.session.miniDir, model);
+    if (!hit.ok) return;
+    this.config.model = hit.model.name;
+    this.config.providerId = hit.provider.id;
+    this.config.providerName = hit.provider.name;
+    this.config.baseURL = hit.provider.baseURL;
+    this.config.apiKey = hit.provider.apiKey;
+  }
+
+  /** Switch model and provider; takes effect on the next call and is remembered. */
+  async setModel(model, providerId) {
     const name = String(model || '').trim();
     if (!name) return { ok: false, reason: '模型为空' };
+    const hit = selectModel(this.session.miniDir, providerId || this.config.providerId, name);
+    if (!hit.ok) return hit;
+    if (this.config.source !== 'env') {
+      this.config.baseURL = hit.provider.baseURL;
+      this.config.apiKey = hit.provider.apiKey;
+      this.config.providerId = hit.provider.id;
+      this.config.providerName = hit.provider.name;
+    }
     this.config.model = name;
-    saveModel(this.session.miniDir, name);
-    await this.session.append({ type: 'model', model: name });
-    return { ok: true, model: name };
+    await this.session.append({ type: 'model', model: name, provider: hit.provider.id });
+    return { ok: true, model: name, provider: hit.provider.id, providerName: hit.provider.name };
   }
 
   /** Change approval mode. */
@@ -793,6 +828,7 @@ export class Agent extends EventEmitter {
     }
     const hit = matches[0];
     await this.session.open(hit.id);
+    await this.restoreModel();
     await this.prepare();
     await this.freezeNotebookState();
     return { ok: true, id: hit.id, title: this.session.title(), count: this.session.events.length, dir: this.workDir };

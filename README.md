@@ -18,7 +18,7 @@ npm install
 
 没有 git 时，下载仓库 ZIP 并解压到任意目录，进入该目录执行 `npm install`。
 
-`npm install` 只安装 `chalk` 和 `yaml`，没有传递依赖。
+`npm install` 只安装 `chalk`，没有传递依赖。
 
 ## 启动
 
@@ -51,23 +51,23 @@ npm run web    # 网页界面
 
 ## 配置
 
-首次启动会依次询问服务地址、密钥和模型名，结果写入 `.mini/provider.json`（仅当前用户可读）：
+首次启动会依次询问服务地址、密钥和模型名，结果写入 `.mini/models.json`（仅当前用户可读）：
 
 | 项目 | 说明 |
 | --- | --- |
-| 服务地址 | OpenAI 兼容接口的根地址，形如 `https://api.example.com/v1`；程序会自行追加 `/chat/completions` |
-| 密钥 | 服务商控制台签发的 API key，输入时不回显 |
+| 服务地址 | OpenAI 兼容接口的根地址，形如 `https://api.example.com/v1`；程序会追加 `/chat/completions` 和 `/models` |
+| 密钥 | 服务商控制台签发的 API key，输入时不回显；本地无鉴权的服务可以留空 |
 | 模型名 | 供应商文档中的模型 id，需要支持工具调用和流式返回 |
 
-三项也可以通过环境变量提供，环境变量优先于配置文件：
+网页「设置 → 模型」里可以管理多个服务商和模型。每个模型单独记录上下文窗口、最大输出、单价和是否支持工具调用；「测试连接」和「拉取模型」会请求 `{服务地址}/models`。终端用 `/model` 列出和切换。
+
+环境变量优先于 `.mini/models.json`：
 
 | 变量 | 作用 |
 | --- | --- |
 | `MINI_BASE_URL` | 接口根地址 |
-| `MINI_API_KEY` | API key |
+| `MINI_API_KEY` | API key，可留空 |
 | `MINI_MODEL` | 模型名 |
-| `MINI_PROVIDER` | 读取本机旧配置时使用的服务商名，默认 `commandcode` |
-| `MINI_CONFIG` | 旧配置 YAML 的路径，默认 `~/.minimax/config.yaml` |
 | `MINI_PORT` | 网页服务端口，默认 `8787` |
 | `MINI_HOST` | 网页服务绑定地址，默认 `127.0.0.1` |
 | `MINI_TOKEN` | 网页访问令牌；绑定到非本机地址时应设置 |
@@ -79,7 +79,7 @@ npm run web    # 网页界面
 - `auto`：直接执行。
 - `confirm`：`shell`、文件写入、笔记本写入和记忆写入需要确认。
 
-模型单价（元 / 百万 token）可在网页设置中填写，仅用于估算花费；不填则只显示 token 用量。
+模型单价（元 / 百万 token）在网页「设置 → 模型」里按模型填写，仅用于估算花费；不填则只显示 token 用量。
 
 ## 数据目录
 
@@ -90,7 +90,7 @@ npm run web    # 网页界面
 | `workspace/` | 产物，按日期和会话分目录 |
 | `notebook/` | 会话笔记本，按会话开始时间命名 |
 | `memory/` | 长期记忆索引与 `topics/` 主题文件 |
-| `.mini/` | 会话日志、模型配置、运行设置、后台任务登记 |
+| `.mini/` | 会话日志、模型注册表 `models.json`、运行设置、后台任务登记 |
 
 把整个程序目录复制到另一台机器即可继续使用。`--dir` 只改变数据根目录，不会移动程序文件。
 
@@ -118,7 +118,7 @@ npm test          # 运行自检（等价于 npm run selfcheck）
 npm run check     # 对全部源码执行 node --check
 ```
 
-自检覆盖上下文压缩、记忆上限、后台任务等待、工具分类、会话路径校验、并发日志写入和文档类型判断，不依赖网络。
+自检覆盖上下文压缩、记忆上限、后台任务等待、工具分类、会话路径校验、并发日志写入、模型注册表和文档类型判断，不依赖网络。
 
 已提交的 `bareloop.exe` 与 `bareloop-web.cmd` 是 Windows 启动器，直接调用 `src/` 下的入口。业务代码修改后无需重新编译启动器；只有 `launcher/bareloop.cs` 改动时才需要重新编译。
 

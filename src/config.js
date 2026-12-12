@@ -1,9 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import YAML from 'yaml';
 
 // ── platform ──
 export const IS_WIN = process.platform === 'win32';
@@ -109,275 +107,418 @@ export function runPowerShell(script, timeout = 60000) {
   });
 }
 
-// ── provider ──
-export const DEFAULT_PROVIDER = 'commandcode';
-
-/** Optional legacy MiniMax configuration file, override with MINI_CONFIG. */
-export function configPath() {
-  return process.env.MINI_CONFIG || path.join(os.homedir(), '.minimax', 'config.yaml');
-}
-
+// ── models ──
 /** Resolve the data directory; the default is `.mini` in the working directory. */
 export function miniDirOf(miniDir) {
   return miniDir || path.join(process.cwd(), '.mini');
 }
 
-export function providerPath(miniDir) {
-  return path.join(miniDirOf(miniDir), 'provider.json');
-}
-
-export function pricingPath(miniDir) {
-  return path.join(miniDirOf(miniDir), 'pricing.json');
-}
-
-export function modelPath(miniDir) {
-  return path.join(miniDirOf(miniDir), 'model');
+export function modelsPath(miniDir) {
+  return path.join(miniDirOf(miniDir), 'models.json');
 }
 
 export function approvalPath(miniDir) {
   return path.join(miniDirOf(miniDir), 'approval');
 }
 
-/** Stored service settings; null when absent or incomplete. */
-export function readProviderOverride(miniDir) {
-  try {
-    const o = JSON.parse(fs.readFileSync(providerPath(miniDir), 'utf8'));
-    if (!o || typeof o !== 'object') return null;
-    const baseURL = String(o.baseURL || '').trim().replace(/\/+$/, '');
-    const apiKey = String(o.apiKey || '').trim();
-    const model = String(o.model || '').trim();
-    if (!baseURL || !apiKey) return null;
-    return { baseURL, apiKey, model };
-  } catch {
-    return null;
-  }
+const MAX_PROVIDERS = 20;
+const MAX_MODELS = 200;
+
+function text(v, max) {
+  return String(v == null ? '' : v).trim().slice(0, max);
 }
 
-/**
- * Persist service settings. The model is optional; an empty key reuses the
- * previously stored key so the UI can change only the model.
- */
-export function saveProviderOverride(miniDir, input) {
-  const dir = miniDirOf(miniDir);
-  const prev = readProviderOverride(dir);
-  const baseURL = String(input?.baseURL || '').trim().replace(/\/+$/, '');
-  const apiKey = String(input?.apiKey || '').trim() || prev?.apiKey || '';
-  const model = String(input?.model || '').trim();
-  if (!baseURL) return { ok: false, reason: 'baseURL 为空' };
-  if (!/^https?:\/\//i.test(baseURL)) return { ok: false, reason: 'baseURL 要以 http:// 或 https:// 开头' };
-  if (!apiKey) return { ok: false, reason: '密钥为空' };
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(providerPath(dir), JSON.stringify({ baseURL, apiKey, model }, null, 2) + '\n', {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-  } catch (err) {
-    return { ok: false, reason: '写不进配置：' + (err?.message || String(err)) };
-  }
-  return { ok: true, baseURL, apiKey, model };
+function newProviderId() {
+  return 'p-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
 }
 
-/** Resolve the effective model configuration. Throws when nothing usable exists. */
-export function loadConfig(opts = {}) {
-  const env = process.env;
-  const miniDir = miniDirOf(opts.miniDir);
-  const saved = readProviderOverride(miniDir);
-  const providerName = env.MINI_PROVIDER || DEFAULT_PROVIDER;
-  const file = configPath();
-
-  let usedSaved = false;
-  let usedFile = false;
-  const pick = (envValue, savedValue) => {
-    if (envValue) return envValue;
-    if (savedValue) {
-      usedSaved = true;
-      return savedValue;
-    }
-    return undefined;
-  };
-
-  let baseURL = pick(env.MINI_BASE_URL, saved?.baseURL);
-  let apiKey = pick(env.MINI_API_KEY, saved?.apiKey);
-  let model = pick(env.MINI_MODEL, saved?.model);
-
-  if (!baseURL || !apiKey || !model) {
-    if (!fs.existsSync(file)) {
-      throw new Error(
-        '找不到模型配置：' + file + '\n可以在界面里填模型服务，或设置 MINI_BASE_URL、MINI_API_KEY、MINI_MODEL。'
-      );
-    }
-    usedFile = true;
-    const cfg = YAML.parse(fs.readFileSync(file, 'utf8'));
-    const provider = cfg?.custom_provider?.[providerName];
-    if (!provider) {
-      const names = Object.keys(cfg?.custom_provider || {});
-      throw new Error('配置里没有服务商 "' + providerName + '"。可用：' + (names.join(', ') || '(无)'));
-    }
-    baseURL = baseURL || provider.options?.baseURL;
-    apiKey = apiKey || provider.options?.apiKey;
-    if (!model) {
-      const models = Object.entries(provider.models || {}).filter(([, m]) => m?.enabled !== false);
-      model = (models.find(([, m]) => m?.tool_call === true) || models[0] || [])[0];
-    }
-  }
-
-  if (!baseURL || !apiKey || !model) {
-    throw new Error('模型配置不完整：需要 baseURL、apiKey、model。');
-  }
-  const source = usedFile ? 'file' : usedSaved ? 'mini' : 'env';
-  return { baseURL: baseURL.replace(/\/+$/, ''), apiKey, model, source };
-}
-
-/** Enabled models for the picker. A stored provider overrides the legacy file. */
-export function listModels(current, miniDir) {
-  const out = [];
-  const saved = readProviderOverride(miniDir);
-  if (saved) {
-    if (saved.model) out.push({ name: saved.model, toolCall: true });
-    if (current && !out.some((m) => m.name === current)) out.unshift({ name: current, toolCall: true });
-    return out;
-  }
-  const providerName = process.env.MINI_PROVIDER || DEFAULT_PROVIDER;
-  const file = configPath();
-  if (fs.existsSync(file)) {
-    try {
-      const cfg = YAML.parse(fs.readFileSync(file, 'utf8')) || {};
-      const provider = cfg?.custom_provider?.[providerName] || {};
-      for (const [name, m] of Object.entries(provider.models || {})) {
-        if (m?.enabled === false) continue;
-        out.push({ name, toolCall: m?.tool_call === true });
-      }
-    } catch {
-      /* A broken config file leaves only the current model. */
-    }
-  }
-  if (current && !out.some((m) => m.name === current)) out.unshift({ name: current, toolCall: true });
-  return out;
-}
-
-/** Model selected in the UI, remembered across restarts. */
-export function readSavedModel(miniDir) {
-  try {
-    return fs.readFileSync(modelPath(miniDir), 'utf8').trim();
-  } catch {
-    return '';
-  }
-}
-
-export function saveModel(miniDir, model) {
-  try {
-    const dir = miniDirOf(miniDir);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(modelPath(dir), model + '\n', 'utf8');
-  } catch {
-    /* Persisting the selection is best effort. */
-  }
-}
-
-let yamlCache = { file: '', mtime: 0, data: null };
-
-/** Read the legacy model config, cached by modification time. */
-function readModelConfig() {
-  const file = configPath();
-  try {
-    const st = fs.statSync(file);
-    if (yamlCache.file === file && yamlCache.mtime === st.mtimeMs) return yamlCache.data;
-    const data = YAML.parse(fs.readFileSync(file, 'utf8')) || {};
-    yamlCache = { file, mtime: st.mtimeMs, data };
-    return data;
-  } catch {
-    return null;
-  }
-}
-
-/** Normalize a price to { in, cached, out }. */
+/** Normalize a price to `{ in, cached, out }`, or null when any field is invalid. */
 function normPrice(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const inP = Number(raw.in ?? raw.input ?? raw.prompt ?? raw.miss);
-  const cachedP = Number(raw.cached ?? raw.cache ?? raw.cachedInput ?? raw.cache_hit);
-  const outP = Number(raw.out ?? raw.output ?? raw.completion);
+  const num = (v) => (v === '' || v == null ? NaN : Number(v));
+  const inP = num(raw.in);
+  const cachedP = num(raw.cached);
+  const outP = num(raw.out);
   if (![inP, cachedP, outP].every((n) => Number.isFinite(n) && n >= 0)) return null;
   return { in: inP, cached: cachedP, out: outP };
 }
 
-/** Find a model entry across both custom and built-in providers. */
-function findModelEntry(data, model) {
-  if (!data) return null;
-  for (const group of [data.custom_provider, data.provider]) {
-    for (const provider of Object.values(group || {})) {
-      const hit = provider?.models?.[model];
-      if (hit) return hit;
-    }
+function normModel(raw) {
+  const name = text(raw?.name, 200);
+  if (!name) return null;
+  const ctx = Number(raw?.context);
+  const out = Number(raw?.output);
+  return {
+    name,
+    context: Number.isFinite(ctx) && ctx > 0 ? Math.round(ctx) : 0,
+    output: Number.isFinite(out) && out > 0 ? Math.round(out) : 0,
+    toolCall: raw?.toolCall !== false,
+    price: raw?.price == null ? null : normPrice(raw.price),
+  };
+}
+
+function normProvider(raw) {
+  const name = text(raw?.name, 60);
+  const baseURL = text(raw?.baseURL, 500).replace(/\/+$/, '');
+  if (!name || !baseURL) return null;
+  const models = [];
+  const seen = new Set();
+  for (const item of Array.isArray(raw?.models) ? raw.models : []) {
+    const m = normModel(item);
+    if (!m || seen.has(m.name)) continue;
+    seen.add(m.name);
+    models.push(m);
+    if (models.length >= MAX_MODELS) break;
+  }
+  const id = /^[A-Za-z0-9_-]{1,40}$/.test(String(raw?.id || '')) ? String(raw.id) : newProviderId();
+  return { id, name, baseURL, apiKey: String(raw?.apiKey == null ? '' : raw.apiKey).trim(), models };
+}
+
+function pickIn(reg, providerId, model) {
+  const name = text(model, 200);
+  if (!name) return null;
+  const providers = providerId ? reg.providers.filter((p) => p.id === providerId) : reg.providers;
+  for (const provider of providers) {
+    const entry = provider.models.find((m) => m.name === name);
+    if (entry) return { provider, model: entry };
   }
   return null;
 }
 
-/** Context window, max output and price for a model. */
-export function modelInfo(model, miniDir) {
-  const entry = findModelEntry(readModelConfig(), model);
-  const limit = entry?.limit || {};
-  return {
-    context: Number(limit.context) || 0,
-    output: Number(limit.output) || 0,
-    price: normPrice(entry?.pricing || entry?.price || entry?.cost),
-  };
+function pickAny(reg) {
+  for (const provider of reg.providers) {
+    if (provider.models.length) return { provider, model: provider.models[0] };
+  }
+  return null;
 }
 
-/** Effective price table: legacy config as the base, `.mini/pricing.json` overrides. */
-export function readPricing(miniDir) {
-  const out = {};
-  const data = readModelConfig();
-  for (const group of [data?.custom_provider, data?.provider]) {
-    for (const provider of Object.values(group || {})) {
-      for (const [name, entry] of Object.entries(provider?.models || {})) {
-        const price = normPrice(entry?.pricing || entry?.price || entry?.cost);
-        if (price) out[name] = price;
-      }
-    }
+function ensureCurrent(reg) {
+  const hit = reg.current ? pickIn(reg, reg.current.provider, reg.current.model) : null;
+  if (hit) {
+    reg.current = { provider: hit.provider.id, model: hit.model.name };
+    return;
   }
+  const any = pickAny(reg);
+  reg.current = any ? { provider: any.provider.id, model: any.model.name } : null;
+}
+
+function normRegistry(raw) {
+  const providers = [];
+  const ids = new Set();
+  for (const item of Array.isArray(raw?.providers) ? raw.providers : []) {
+    const p = normProvider(item);
+    if (!p) continue;
+    while (ids.has(p.id)) p.id = newProviderId();
+    ids.add(p.id);
+    providers.push(p);
+    if (providers.length >= MAX_PROVIDERS) break;
+  }
+  const reg = { version: 1, current: null, providers };
+  const hit = pickIn(reg, text(raw?.current?.provider, 40), text(raw?.current?.model, 200));
+  reg.current = hit ? { provider: hit.provider.id, model: hit.model.name } : null;
+  ensureCurrent(reg);
+  return reg;
+}
+
+function providerNameFor(baseURL) {
   try {
-    const saved = JSON.parse(fs.readFileSync(pricingPath(miniDir), 'utf8'));
-    for (const [name, price] of Object.entries(saved || {})) {
-      const normalized = normPrice(price);
-      if (normalized) out[name] = normalized;
-    }
+    return text(new URL(baseURL).hostname.replace(/^www\./, ''), 60) || 'default';
+  } catch {
+    return 'default';
+  }
+}
+
+/** One-time import of the pre-registry files; later reads use models.json only. */
+function migrateLegacy(dir) {
+  const reg = { version: 1, current: null, providers: [] };
+  let old = null;
+  try {
+    old = JSON.parse(fs.readFileSync(path.join(dir, 'provider.json'), 'utf8'));
+  } catch {
+    old = null;
+  }
+  if (!old || typeof old !== 'object') return reg;
+  const baseURL = text(old.baseURL, 500).replace(/\/+$/, '');
+  if (!baseURL) return reg;
+  let modelName = text(old.model, 200);
+  try {
+    const saved = fs.readFileSync(path.join(dir, 'model'), 'utf8').trim();
+    if (saved) modelName = text(saved, 200);
+  } catch {
+    /* No remembered selection. */
+  }
+  let price = null;
+  try {
+    const table = JSON.parse(fs.readFileSync(path.join(dir, 'pricing.json'), 'utf8'));
+    if (modelName && table && table[modelName]) price = normPrice(table[modelName]);
   } catch {
     /* No saved price table. */
   }
-  return out;
+  const provider = normProvider({
+    name: providerNameFor(baseURL),
+    baseURL,
+    apiKey: old.apiKey,
+    models: modelName ? [{ name: modelName, price }] : [],
+  });
+  if (!provider) return reg;
+  reg.providers.push(provider);
+  if (provider.models.length) reg.current = { provider: provider.id, model: provider.models[0].name };
+  return reg;
 }
 
-/** Save one model's price; a null price deletes the entry. */
-export function savePricing(miniDir, model, price) {
+let registryCache = { file: '', mtimeMs: -1, raw: null };
+
+function writeRegistry(dir, reg) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(modelsPath(dir), JSON.stringify(reg, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  registryCache = { file: '', mtimeMs: -1, raw: null };
+}
+
+export function readRegistry(miniDir) {
   const dir = miniDirOf(miniDir);
-  const name = String(model || '').trim();
-  if (!name) return { ok: false, reason: '模型为空' };
-  let all = {};
+  const file = modelsPath(dir);
+  let mtimeMs = -1;
   try {
-    all = JSON.parse(fs.readFileSync(pricingPath(dir), 'utf8')) || {};
+    mtimeMs = fs.statSync(file).mtimeMs;
   } catch {
-    all = {};
+    mtimeMs = -1;
   }
-  if (price == null) {
-    delete all[name];
-  } else {
-    const filled = [price.in, price.cached, price.out].every((v) => v != null && String(v).trim() !== '');
-    if (!filled) return { ok: false, reason: '三个单价都要填（元/百万 token）' };
-    const normalized = normPrice(price);
-    if (!normalized) return { ok: false, reason: '三个单价都要填非负数（元/百万 token）' };
-    all[name] = normalized;
+  if (mtimeMs >= 0 && registryCache.file === file && registryCache.mtimeMs === mtimeMs) {
+    return normRegistry(registryCache.raw);
   }
+  let raw = null;
   try {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(pricingPath(dir), JSON.stringify(all, null, 2) + '\n', {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-  } catch (err) {
-    return { ok: false, reason: '写不进单价：' + (err?.message || String(err)) };
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    raw = null;
   }
-  return { ok: true, price: price == null ? null : normPrice(price) };
+  if (!raw || typeof raw !== 'object') {
+    const migrated = migrateLegacy(dir);
+    if (migrated.providers.length) {
+      try {
+        writeRegistry(dir, migrated);
+        mtimeMs = fs.statSync(file).mtimeMs;
+        raw = migrated;
+      } catch {
+        /* Keep the migrated view even when it cannot be persisted. */
+      }
+    }
+    registryCache = { file, mtimeMs, raw: raw || migrated };
+    return normRegistry(raw || migrated);
+  }
+  registryCache = { file, mtimeMs, raw };
+  return normRegistry(raw);
+}
+
+export function catalog(miniDir) {
+  const reg = readRegistry(miniDir);
+  return { current: reg.current, providers: reg.providers };
+}
+
+export function hasUsableModel(miniDir) {
+  const reg = readRegistry(miniDir);
+  const hit = reg.current ? pickIn(reg, reg.current.provider, reg.current.model) : null;
+  return Boolean(hit && hit.provider.baseURL && hit.model.name);
+}
+
+/** Resolve the effective model configuration. Throws when nothing usable exists. */
+export function loadConfig(opts = {}) {
+  const miniDir = miniDirOf(opts.miniDir);
+  const reg = readRegistry(miniDir);
+  const hit = reg.current ? pickIn(reg, reg.current.provider, reg.current.model) : null;
+  const env = process.env;
+  const envBase = text(env.MINI_BASE_URL, 500).replace(/\/+$/, '');
+  const envKey = String(env.MINI_API_KEY == null ? '' : env.MINI_API_KEY).trim();
+  const envModel = text(env.MINI_MODEL, 200);
+  const baseURL = envBase || hit?.provider.baseURL || '';
+  const apiKey = envKey || hit?.provider.apiKey || '';
+  const model = envModel || hit?.model.name || '';
+  if (!baseURL || !model) {
+    throw new Error('还没有可用模型：在网页「设置 → 模型」里添加服务商和模型，或设置 MINI_BASE_URL、MINI_MODEL。');
+  }
+  const endpointFromEnv = Boolean(envBase || envKey);
+  return {
+    baseURL: baseURL.replace(/\/+$/, ''),
+    apiKey,
+    model,
+    providerId: endpointFromEnv ? '' : hit?.provider.id || '',
+    providerName: endpointFromEnv ? 'env' : hit?.provider.name || '',
+    source: envBase || envKey || envModel ? 'env' : 'file',
+  };
+}
+
+/** Find a model by provider id (optional) and model name. */
+export function findModel(miniDir, model, providerId) {
+  const reg = readRegistry(miniDir);
+  const hit = pickIn(reg, providerId, model);
+  if (!hit) return { ok: false, reason: '没有这个模型：' + (text(model, 200) || '（空）') };
+  return { ok: true, provider: hit.provider, model: hit.model };
+}
+
+/** Remember the selection so the next launch and new sessions use it. */
+export function selectModel(miniDir, providerId, model) {
+  const dir = miniDirOf(miniDir);
+  const reg = readRegistry(dir);
+  const hit = pickIn(reg, providerId, model);
+  if (!hit) return { ok: false, reason: '没有这个模型：' + (text(model, 200) || '（空）') };
+  reg.current = { provider: hit.provider.id, model: hit.model.name };
+  try {
+    writeRegistry(dir, reg);
+  } catch (err) {
+    return { ok: false, reason: '写不进模型配置：' + (err?.message || String(err)) };
+  }
+  return { ok: true, provider: hit.provider, model: hit.model };
+}
+
+/** Create or update a provider. An omitted apiKey keeps the stored key. */
+export function saveProvider(miniDir, input) {
+  const dir = miniDirOf(miniDir);
+  const reg = readRegistry(dir);
+  const name = text(input?.name, 60);
+  const baseURL = text(input?.baseURL, 500).replace(/\/+$/, '');
+  if (!name) return { ok: false, reason: '服务商名称不能为空' };
+  if (!/^https?:\/\//i.test(baseURL)) return { ok: false, reason: '地址要以 http:// 或 https:// 开头' };
+  const id = text(input?.id, 40);
+  const existing = id ? reg.providers.find((p) => p.id === id) : null;
+  if (id && !existing) return { ok: false, reason: '没有这个服务商' };
+  if (!existing && reg.providers.length >= MAX_PROVIDERS) return { ok: false, reason: '服务商最多 ' + MAX_PROVIDERS + ' 个' };
+  if (reg.providers.some((p) => p.name === name && p !== existing)) return { ok: false, reason: '已有同名服务商：' + name };
+  const hasKey = Boolean(input) && Object.prototype.hasOwnProperty.call(input, 'apiKey');
+  const apiKey = hasKey ? String(input.apiKey == null ? '' : input.apiKey).trim() : existing?.apiKey || '';
+  let provider;
+  if (existing) {
+    existing.name = name;
+    existing.baseURL = baseURL;
+    existing.apiKey = apiKey;
+    provider = existing;
+  } else {
+    provider = { id: newProviderId(), name, baseURL, apiKey, models: [] };
+    reg.providers.push(provider);
+  }
+  ensureCurrent(reg);
+  try {
+    writeRegistry(dir, reg);
+  } catch (err) {
+    return { ok: false, reason: '写不进模型配置：' + (err?.message || String(err)) };
+  }
+  return { ok: true, provider, current: reg.current };
+}
+
+export function deleteProvider(miniDir, id) {
+  const dir = miniDirOf(miniDir);
+  const reg = readRegistry(dir);
+  const idx = reg.providers.findIndex((p) => p.id === id);
+  if (idx < 0) return { ok: false, reason: '没有这个服务商' };
+  reg.providers.splice(idx, 1);
+  if (reg.current?.provider === id) reg.current = null;
+  ensureCurrent(reg);
+  try {
+    writeRegistry(dir, reg);
+  } catch (err) {
+    return { ok: false, reason: '写不进模型配置：' + (err?.message || String(err)) };
+  }
+  return { ok: true, current: reg.current, removed: id };
+}
+
+/** Create or update one model. `original` renames an existing model id. */
+export function saveModelEntry(miniDir, providerId, input) {
+  const dir = miniDirOf(miniDir);
+  const reg = readRegistry(dir);
+  const provider = reg.providers.find((p) => p.id === providerId);
+  if (!provider) return { ok: false, reason: '没有这个服务商' };
+  if (input?.price != null && !normPrice(input.price)) {
+    return { ok: false, reason: '单价三项都要填非负数（元/百万 token），或全部留空' };
+  }
+  const entry = normModel(input);
+  if (!entry) return { ok: false, reason: '模型 id 不能为空' };
+  const original = text(input?.original, 200);
+  if (original && original !== entry.name) {
+    const oldIdx = provider.models.findIndex((m) => m.name === original);
+    if (oldIdx >= 0) provider.models.splice(oldIdx, 1);
+    if (reg.current?.provider === providerId && reg.current.model === original) reg.current.model = entry.name;
+  }
+  const idx = provider.models.findIndex((m) => m.name === entry.name);
+  if (idx >= 0) provider.models[idx] = entry;
+  else {
+    if (provider.models.length >= MAX_MODELS) return { ok: false, reason: '一个服务商最多 ' + MAX_MODELS + ' 个模型' };
+    provider.models.push(entry);
+  }
+  ensureCurrent(reg);
+  try {
+    writeRegistry(dir, reg);
+  } catch (err) {
+    return { ok: false, reason: '写不进模型配置：' + (err?.message || String(err)) };
+  }
+  return { ok: true, entry, current: reg.current };
+}
+
+export function deleteModelEntry(miniDir, providerId, model) {
+  const dir = miniDirOf(miniDir);
+  const reg = readRegistry(dir);
+  const provider = reg.providers.find((p) => p.id === providerId);
+  if (!provider) return { ok: false, reason: '没有这个服务商' };
+  const name = text(model, 200);
+  if (!provider.models.some((m) => m.name === name)) return { ok: false, reason: '没有这个模型：' + name };
+  provider.models = provider.models.filter((m) => m.name !== name);
+  if (reg.current?.provider === providerId && reg.current.model === name) reg.current = null;
+  ensureCurrent(reg);
+  try {
+    writeRegistry(dir, reg);
+  } catch (err) {
+    return { ok: false, reason: '写不进模型配置：' + (err?.message || String(err)) };
+  }
+  return { ok: true, current: reg.current, removed: name };
+}
+
+/** Add remotely listed models that the provider does not have yet. */
+export function addModels(miniDir, providerId, names) {
+  const dir = miniDirOf(miniDir);
+  const reg = readRegistry(dir);
+  const provider = reg.providers.find((p) => p.id === providerId);
+  if (!provider) return { ok: false, reason: '没有这个服务商' };
+  let added = 0;
+  for (const raw of Array.isArray(names) ? names : []) {
+    const name = text(raw, 200);
+    if (!name || provider.models.some((m) => m.name === name)) continue;
+    if (provider.models.length >= MAX_MODELS) break;
+    provider.models.push({ name, context: 0, output: 0, toolCall: true, price: null });
+    added++;
+  }
+  ensureCurrent(reg);
+  if (added) {
+    try {
+      writeRegistry(dir, reg);
+    } catch (err) {
+      return { ok: false, reason: '写不进模型配置：' + (err?.message || String(err)) };
+    }
+  }
+  return { ok: true, added, total: provider.models.length };
+}
+
+/** Context window, max output and price for a model. */
+export function modelInfo(model, miniDir, providerId) {
+  const reg = readRegistry(miniDir);
+  const hit = pickIn(reg, providerId, model) || pickIn(reg, '', model);
+  return {
+    context: hit?.model.context || 0,
+    output: hit?.model.output || 0,
+    price: hit?.model.price || null,
+  };
+}
+
+/** Price table keyed by model name; the current provider wins on duplicates. */
+export function pricingTable(miniDir) {
+  const reg = readRegistry(miniDir);
+  const out = {};
+  const apply = (p) => {
+    for (const m of p.models) if (m.price) out[m.name] = m.price;
+  };
+  reg.providers.forEach((p) => {
+    if (p.id !== reg.current?.provider) apply(p);
+  });
+  const current = reg.providers.find((p) => p.id === reg.current?.provider);
+  if (current) apply(current);
+  return out;
 }
 
 const APPROVAL_MODES = new Set(['auto', 'confirm']);
@@ -572,32 +713,22 @@ export function limits(miniDir) {
 }
 
 // ── setup ──
-/** When all three environment variables are set, no prompt or file is needed. */
+/** When the endpoint and model come from the environment, no prompt or file is needed. */
 export function fromEnv() {
   const e = process.env;
-  const v = [e.MINI_BASE_URL, e.MINI_API_KEY, e.MINI_MODEL].map((s) => String(s || '').trim());
-  return v.every(Boolean) ? { baseURL: v[0], apiKey: v[1], model: v[2] } : null;
+  const baseURL = text(e.MINI_BASE_URL, 500);
+  const model = text(e.MINI_MODEL, 200);
+  if (!baseURL || !model) return null;
+  return { baseURL, apiKey: String(e.MINI_API_KEY || '').trim(), model };
 }
 
-/** Read the legacy local config only to pre-fill the prompt defaults. */
-export function detect() {
-  const file = configPath();
-  let cfg;
-  try {
-    cfg = YAML.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return {};
-  }
-  const name = process.env.MINI_PROVIDER || DEFAULT_PROVIDER;
-  const provider = cfg?.custom_provider?.[name] || cfg?.provider?.[name];
-  if (!provider) return {};
-  const models = Object.entries(provider.models || {}).filter(([, m]) => m?.enabled !== false);
-  return {
-    baseURL: String(provider.options?.baseURL || '').trim(),
-    apiKey: String(provider.options?.apiKey || '').trim(),
-    model: ((models.find(([, m]) => m?.tool_call === true) || models[0] || [])[0]) || '',
-    from: file,
-  };
+function uniqueProviderName(reg, base, exceptId) {
+  const used = new Set(reg.providers.filter((p) => p.id !== exceptId).map((p) => p.name));
+  const root = text(base, 56) || 'default';
+  let name = root;
+  let i = 2;
+  while (used.has(name)) name = root + '-' + i++;
+  return name;
 }
 
 /**
@@ -742,21 +873,21 @@ function createReader(input, output) {
 }
 
 /**
- * Ask for the service settings and write `.mini/provider.json`.
+ * Ask for the service settings and write `.mini/models.json`.
  * Returns `{ ok, skipped, path }` or `{ ok: false, reason }`.
  */
 export async function runSetup({ miniDir, force = false, input = process.stdin, output = process.stdout } = {}) {
   const dir = miniDirOf(miniDir);
-  const file = providerPath(dir);
-  if (!force && readProviderOverride(dir)) return { ok: true, skipped: true, reason: '已配置', path: file };
+  const file = modelsPath(dir);
+  if (!force && hasUsableModel(dir)) return { ok: true, skipped: true, reason: '已配置', path: file };
   if (!force && fromEnv()) return { ok: true, skipped: true, reason: '环境变量', path: file };
 
-  const saved = readProviderOverride(dir);
-  const found = detect();
+  const reg = readRegistry(dir);
+  const hit = reg.current ? pickIn(reg, reg.current.provider, reg.current.model) : null;
   const guess = {
-    baseURL: saved?.baseURL || found.baseURL || '',
-    apiKey: saved?.apiKey || found.apiKey || '',
-    model: saved?.model || found.model || '',
+    baseURL: hit?.provider.baseURL || '',
+    apiKey: hit?.provider.apiKey || '',
+    model: hit?.model.name || '',
   };
   const say = (t = '') => output.write(t + '\n');
 
@@ -764,10 +895,8 @@ export async function runSetup({ miniDir, force = false, input = process.stdin, 
   say('  模型服务');
   say('  ' + '─'.repeat(46));
   say('  OpenAI 兼容的 /chat/completions，模型要支持 tools 调用和流式返回。');
-  if (guess.baseURL || guess.apiKey || guess.model) say('  回车采用方括号里的值。');
-  else say('  三项都要手填。服务地址是供应商给的接口根，形如 https://api.example.com/v1。');
-  if (saved) say('  方括号里是现在生效的配置，只改想改的那一项就行。');
-  else if (found.from) say('  默认值读自 ' + found.from + '，填完会一起写进 .mini/provider.json。');
+  if (guess.baseURL) say('  回车采用方括号里的值，只改想改的那一项就行。');
+  else say('  服务地址是供应商给的接口根，形如 https://api.example.com/v1。');
   say('');
 
   const ask = createReader(input, output);
@@ -779,15 +908,15 @@ export async function runSetup({ miniDir, force = false, input = process.stdin, 
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
       const rawBase = await line('服务地址', guess.baseURL || '', false, 'https://api.example.com/v1');
-      const baseURL = rawBase || guess.baseURL || '';
-      const keyHint = !guess.apiKey ? '' : saved?.apiKey ? '回车沿用已存的' : '已探测到，回车沿用';
+      const baseURL = (rawBase || guess.baseURL || '').replace(/\/+$/, '');
+      const keyHint = guess.apiKey ? '回车沿用已存的' : '本地服务可留空';
       const apiKey = (await line('密钥', keyHint, true, 'sk-...，输入不回显')) || guess.apiKey || '';
       const rawModel = await line('模型名', guess.model || '', false, '供应商文档里的模型 id');
       const model = rawModel || guess.model || '';
 
-      if (!baseURL || !apiKey || !model) {
+      if (!baseURL || !model) {
         say('');
-        say('  三项都要填，再来一次。');
+        say('  地址和模型名必填，再来一次。');
         say('');
         continue;
       }
@@ -798,25 +927,39 @@ export async function runSetup({ miniDir, force = false, input = process.stdin, 
         continue;
       }
 
-      const stored = saveProviderOverride(dir, { baseURL, apiKey, model });
+      const name = uniqueProviderName(reg, hit?.provider.name || providerNameFor(baseURL), hit?.provider.id);
+      const stored = saveProvider(dir, { id: hit?.provider.id, name, baseURL, apiKey });
       if (!stored.ok) {
         say('');
         say('  没写进去：' + stored.reason);
-        say('  也可以设环境变量 MINI_BASE_URL / MINI_API_KEY / MINI_MODEL 再启动。');
         say('');
         return { ok: false, reason: stored.reason };
       }
+      const entry = saveModelEntry(dir, stored.provider.id, {
+        name: model,
+        context: hit?.model.context || 0,
+        output: hit?.model.output || 0,
+        toolCall: true,
+        price: hit?.model.price || null,
+      });
+      if (!entry.ok) {
+        say('');
+        say('  没写进去：' + entry.reason);
+        say('');
+        return { ok: false, reason: entry.reason };
+      }
+      const chosen = selectModel(dir, stored.provider.id, model);
 
       say('');
       say('  已存 ' + file);
-      say('  以后直接启动，不再问。改配置跑 bareloop setup，网页里也能在「设置 → 模型服务」改。');
+      say('  以后直接启动，不再问。改配置跑 bareloop setup，网页里也能在「设置 → 模型」改。');
       say('');
-      return { ok: true, path: file, baseURL: stored.baseURL, model: stored.model };
+      return { ok: true, path: file, baseURL: stored.provider.baseURL, model: chosen.ok ? chosen.model.name : model };
     }
 
     say('  三次都没填对。');
     if (ask.ended()) say('  标准输入已经结束，这里没法问答：先在终端里跑一次 bareloop setup。');
-    say('  也可以设环境变量 MINI_BASE_URL / MINI_API_KEY / MINI_MODEL 再启动。');
+    say('  也可以设环境变量 MINI_BASE_URL、MINI_MODEL（密钥可选）再启动。');
     say('');
     return { ok: false, reason: '问答未完成' };
   } finally {

@@ -3,7 +3,7 @@ import readline from 'node:readline';
 import path from 'node:path';
 import chalk from 'chalk';
 import { Agent } from './agent.js';
-import { loadConfig, runSetup, DEFAULTS, RULES, limits, saveSettings } from './config.js';
+import { loadConfig, runSetup, catalog, DEFAULTS, RULES, limits, saveSettings } from './config.js';
 import { oneLine, briefOf } from './util.js';
 
 // ── render ──
@@ -71,10 +71,10 @@ const ICON = {
   web_search: '⌕', fetch_url: '↗',
   finish: '✔',
 };
-const COMMANDS = ['/new', '/sessions', '/resume', '/history', '/set', '/exit'];
+const COMMANDS = ['/new', '/sessions', '/resume', '/history', '/model', '/set', '/exit'];
 
 // Terminal-editable settings: runtime parameters only. Theme and accent are
-// web UI options; the endpoint and key live in .mini/provider.json.
+// web UI options; providers and models live in .mini/models.json.
 const SETTINGS_UI = [
   ['maxSteps', '单轮步数上限'],
   ['maxWallMin', '单轮墙钟（分钟）'],
@@ -356,17 +356,55 @@ export async function startRepl({ input = process.stdin, output = process.stdout
       renderRounds(all.slice(-3), Math.max(0, all.length - 3));
       return write('\n');
     }
+    if (cmd === '/model') {
+      const reg = catalog(agent.miniDir);
+      const flat = [];
+      for (const p of reg.providers) for (const m of p.models) flat.push({ provider: p, model: m });
+      if (!flat.length) return write(chalk.dim('  还没有模型。用 bareloop setup，或到网页「设置 → 模型」添加。\n'));
+      if (!arg) {
+        write('\n' + chalk.bold('  模型') + chalk.dim('  /model <编号 | 模型名> 切换') + '\n');
+        for (const [i, it] of flat.entries()) {
+          const on = it.provider.id === agent.config.providerId && it.model.name === agent.config.model;
+          write(
+            '  ' +
+              (on ? chalk.green('●') + ' ' : '  ') +
+              chalk.dim('[' + (i + 1) + '] ') +
+              chalk.cyan(it.model.name) +
+              chalk.dim('  ' + it.provider.name) +
+              (it.model.context ? chalk.dim('  ' + it.model.context + ' 窗口') : '') +
+              '\n'
+          );
+        }
+        return write('\n');
+      }
+      const n = Number(arg);
+      let hit = Number.isInteger(n) && n >= 1 && n <= flat.length ? flat[n - 1] : null;
+      if (!hit) {
+        const slash = arg.indexOf('/');
+        const providerName = slash > 0 ? arg.slice(0, slash) : '';
+        const modelName = slash > 0 ? arg.slice(slash + 1) : arg;
+        const cands = flat.filter(
+          (it) => it.model.name === modelName && (!providerName || it.provider.name === providerName || it.provider.id === providerName)
+        );
+        if (cands.length > 1) {
+          write(chalk.yellow('  同名模型出现在多个服务商，带上服务商名：\n'));
+          for (const it of cands) write(chalk.dim('    ' + it.provider.name + '/' + it.model.name + '\n'));
+          return;
+        }
+        hit = cands[0] || null;
+      }
+      if (!hit) return write(chalk.yellow('  没有这个模型：' + arg + '\n'));
+      const r = await agent.setModel(hit.model.name, hit.provider.id);
+      if (!r.ok) return write(chalk.yellow('  ' + r.reason + '\n'));
+      return write(chalk.dim('  已切到 ' + hit.provider.name + ' · ' + hit.model.name + '\n'));
+    }
     if (cmd === '/set') return handleSet(arg);
     const guess = COMMANDS.find((k) => k.startsWith(cmd));
     write(chalk.yellow('  未知命令：' + cmd + (guess ? '，你是不是想输入 ' + guess + '？' : '') + '\n') + chalk.dim('  可用：' + COMMANDS.join(' · ') + '\n'));
   }
 
   // ── 输入 ────────────────────────────────────────────────────
-  const promptText = () => {
-    const title = agent.session.title();
-    const n = rounds().length;
-    return chalk.dim('  ' + (title ? oneLine(title, 14) : '新会话') + (n ? ' · ' + n + ' 轮' : '')) + chalk.cyan.bold(' › ');
-  };
+  const promptText = () => chalk.cyan.bold('  › ');
   function backToPrompt() {
     state.running = false; state.controller = null;
     if (state.closed) return;

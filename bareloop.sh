@@ -17,8 +17,8 @@ help() {
   bareloop.sh --dir /path  指定工作目录，产物和会话都生成在那里
   bareloop.sh --help       这份说明
 
-  启动会先看 .mini/provider.json：没有就问服务地址、密钥、模型名，写完不再问。
-  也可以不用问答，设环境变量 MINI_BASE_URL / MINI_API_KEY / MINI_MODEL。
+  启动会先看 .mini/models.json：没有就问服务地址、密钥、模型名，写完不再问。
+  也可以不用问答，设环境变量 MINI_BASE_URL / MINI_API_KEY / MINI_MODEL；本地服务密钥可留空。
 
 TXT
 }
@@ -62,7 +62,7 @@ fi
 
 command -v node >/dev/null 2>&1 || fail '没找到 node。装一个 LTS：https://nodejs.org ，或 nvm install --lts'
 
-# 没有 .mini/provider.json 就先问一遍：config.js 自己判断，配好了立刻返回 0。
+# 没有 .mini/models.json 就先问一遍：config.js 自己判断，配好了立刻返回 0。
 if [ "$setup" = "1" ]; then
   ( cd "$workDir" && node "$here/src/config.js" --force ) || exit $?
   exit 0

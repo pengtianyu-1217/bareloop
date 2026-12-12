@@ -8,7 +8,19 @@ import { buildMessages, foldPoint, repair, estimateTokens, SessionStore, isSessi
 import { INFORMATIONAL_TOOLS, PARALLEL_TOOLS, SOURCE_WRITING_TOOLS } from '../src/agent.js';
 import { toolDefinitions, extractDocument } from '../src/tools.js';
 import { compress, compressNote } from '../src/model.js';
-import { IS_WIN } from '../src/config.js';
+import {
+  IS_WIN,
+  readRegistry,
+  loadConfig,
+  saveProvider,
+  saveModelEntry,
+  deleteModelEntry,
+  deleteProvider,
+  selectModel,
+  addModels,
+  modelInfo,
+  pricingTable,
+} from '../src/config.js';
 
 // 自检在两个平台都跑：命令按平台给出；PowerShell 语法喂给 bash 会失败
 const BIG_CMD = IS_WIN
@@ -475,6 +487,79 @@ try {
 } finally {
   globalThis.fetch = webRealFetch;
 }
+
+// ── 14. 模型注册表：旧配置迁移、增删、选择 ────────────────────
+const regDir = path.join(base, 'registry');
+await fs.mkdir(regDir, { recursive: true });
+await fs.writeFile(
+  path.join(regDir, 'provider.json'),
+  JSON.stringify({ baseURL: 'https://legacy.example.com/v1/', apiKey: 'sk-legacy', model: 'legacy-model' })
+);
+await fs.writeFile(path.join(regDir, 'pricing.json'), JSON.stringify({ 'legacy-model': { in: 1, cached: 0.5, out: 2 } }));
+const reg0 = readRegistry(regDir);
+assert.strictEqual(reg0.current.model, 'legacy-model');
+assert.deepStrictEqual(reg0.providers[0].models[0].price, { in: 1, cached: 0.5, out: 2 });
+const envKeys = ['MINI_BASE_URL', 'MINI_API_KEY', 'MINI_MODEL'];
+const envSaved = envKeys.map((k) => process.env[k]);
+for (const k of envKeys) delete process.env[k];
+try {
+  assert.strictEqual(loadConfig({ miniDir: regDir }).model, 'legacy-model');
+} finally {
+  envKeys.forEach((k, i) => {
+    if (envSaved[i] == null) delete process.env[k];
+    else process.env[k] = envSaved[i];
+  });
+}
+ok('旧 provider.json / pricing.json 迁移成模型注册表');
+
+const local = saveProvider(regDir, { name: 'local', baseURL: 'http://127.0.0.1:11434/v1' });
+assert.ok(local.ok && local.provider.apiKey === '', '本地服务商可以不带密钥');
+assert.ok(saveModelEntry(regDir, local.provider.id, { name: 'qwen', context: 32768, output: 8192, toolCall: true, price: null }).ok);
+assert.ok(selectModel(regDir, local.provider.id, 'qwen').ok);
+assert.strictEqual(readRegistry(regDir).current.model, 'qwen');
+assert.strictEqual(modelInfo('qwen', regDir).context, 32768);
+ok('多服务商/模型注册、选择与窗口信息');
+
+assert.ok(
+  saveModelEntry(regDir, local.provider.id, {
+    original: 'qwen',
+    name: 'qwen3',
+    context: 65536,
+    output: 8192,
+    toolCall: true,
+    price: { in: 2, cached: 1, out: 4 },
+  }).ok
+);
+assert.strictEqual(readRegistry(regDir).current.model, 'qwen3', '改名后 current 要跟着走');
+assert.deepStrictEqual(pricingTable(regDir).qwen3, { in: 2, cached: 1, out: 4 });
+assert.strictEqual(addModels(regDir, local.provider.id, ['qwen3', 'llama3', 'llama3']).added, 1, '拉取模型要去重');
+ok('模型改名、单价表与拉取去重');
+
+assert.strictEqual(saveProvider(regDir, { name: 'x', baseURL: 'ftp://x' }).ok, false);
+assert.strictEqual(saveModelEntry(regDir, local.provider.id, { name: 'bad', price: { in: 1 } }).ok, false);
+assert.ok(deleteModelEntry(regDir, local.provider.id, 'qwen3').ok);
+assert.ok(deleteProvider(regDir, local.provider.id).ok);
+assert.strictEqual(readRegistry(regDir).current.model, 'legacy-model', '删除后 current 回落到剩余模型');
+ok('非法输入被拒，删除后回落到剩余模型');
+
+const modelDirs = {
+  workspaceDir: path.join(base, 'mw'),
+  notebookDir: path.join(base, 'mn'),
+  memoryDir: path.join(base, 'mm'),
+  miniDir: path.join(base, '.mini-model'),
+};
+const mkModelAgent = () => new Agent({ config: { model: 'stub' }, cwd: base, ...modelDirs });
+const restoreProvider = saveProvider(modelDirs.miniDir, { name: 'restore', baseURL: 'http://restore.example/v1' });
+assert.ok(saveModelEntry(modelDirs.miniDir, restoreProvider.provider.id, { name: 'demo', context: 4096 }).ok);
+const ma = mkModelAgent();
+await ma.init();
+await ma.session.append({ type: 'model', model: 'demo', provider: restoreProvider.provider.id });
+const mb = mkModelAgent();
+await mb.openSession(ma.session.id);
+assert.strictEqual(mb.config.model, 'demo');
+assert.strictEqual(mb.config.providerId, restoreProvider.provider.id);
+assert.strictEqual(mb.config.baseURL, 'http://restore.example/v1');
+ok('恢复会话时沿用它最后用过的模型');
 
 await fs.rm(base, { recursive: true, force: true });
 console.log('\n全部通过');

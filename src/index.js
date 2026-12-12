@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import readline from 'node:readline';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import chalk from 'chalk';
 import { Agent } from './agent.js';
 import { loadConfig, runSetup, catalog, DEFAULTS, RULES, limits, saveSettings } from './config.js';
-import { oneLine, briefOf } from './util.js';
+import { oneLine, briefOf, exists } from './util.js';
 
 // ── render ──
 const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\n]+\*)|(\[[^\]]+\]\([^)\s]+\))/g;
@@ -404,6 +405,57 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   }
 
   // ── 输入 ────────────────────────────────────────────────────
+  const IMAGE_EXT = /\.(png|jpe?g|webp|gif|bmp)$/i;
+
+  /** Copy a file into the session directory under a free name. */
+  async function copyInto(src, dir) {
+    const base = path.basename(src);
+    if (path.resolve(path.dirname(src)) === path.resolve(dir)) return base;
+    const ext = path.extname(base);
+    const stem = base.slice(0, base.length - ext.length) || 'image';
+    await fs.mkdir(dir, { recursive: true });
+    for (let i = 0; i < 1000; i++) {
+      const name = i ? stem + '-' + i + ext : base;
+      if (!(await exists(path.join(dir, name)))) {
+        await fs.copyFile(src, path.join(dir, name));
+        return name;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * A line holding nothing but an image path becomes an attachment: pasting a
+   * screenshot into the terminal hands over its path, not the pixels.
+   */
+  async function collectImages(text, dir) {
+    const keep = [];
+    const images = [];
+    for (const raw of text.split('\n')) {
+      const cand = raw
+        .trim()
+        .replace(/^\[图片\]\s*/, '')
+        .replace(/^["']|["']$/g, '')
+        .trim();
+      if (!IMAGE_EXT.test(cand)) {
+        keep.push(raw);
+        continue;
+      }
+      let src = '';
+      for (const base of [dir, process.cwd()]) {
+        const p = path.isAbsolute(cand) ? cand : path.resolve(base, cand);
+        if (await exists(p)) {
+          src = p;
+          break;
+        }
+      }
+      const name = src ? await copyInto(src, dir) : '';
+      if (name) images.push({ name });
+      else keep.push(raw);
+    }
+    return { text: keep.join('\n').trim(), images };
+  }
+
   const promptText = () => chalk.cyan.bold('  › ');
   function backToPrompt() {
     state.running = false; state.controller = null;
@@ -430,12 +482,15 @@ export async function startRepl({ input = process.stdin, output = process.stdout
       queue.push(text);
       return write(chalk.dim('  已排队，当前目标结束后发送：' + oneLine(text, 40) + '\n'));
     }
+    const job = await collectImages(text, agent.workDir);
+    if (!job.text && !job.images.length) return backToPrompt();
+    if (job.images.length) write(chalk.dim('  附上 ' + job.images.length + ' 张图片\n'));
     state.running = true;
     state.steps = 0;
     state.runStart = Date.now();
     state.controller = new AbortController();
     try {
-      await agent.run(text, { signal: state.controller.signal });
+      await agent.run(job.text, { signal: state.controller.signal, images: job.images });
     } finally {
       backToPrompt();
     }

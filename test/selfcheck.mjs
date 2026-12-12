@@ -356,6 +356,106 @@ assert.strictEqual(await cListDir(sag), cFilesBefore, '提醒之后不该凭空�
 assert.strictEqual(cw3.end.at(-1).done, false);
 ok('动过磁盘但没产物：只提醒一次，允许直接给结论');
 
+const iag = mk();
+await iag.init();
+await fs.writeFile(
+  path.join(iag.workDir, 'shot.png'),
+  Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+);
+cScript = [{ text: '看见了。' }];
+cBodies.length = 0;
+await iag.run('这张图是什么', { images: [{ name: 'shot.png' }] });
+const iUser = cBodies[0].messages.find((m) => m.role === 'user' && Array.isArray(m.content));
+assert.ok(iUser, '贴的图应当直接嵌在 user 消息里');
+const iShot = iUser.content.find((p) => p.type === 'image_url');
+assert.ok(iShot && iShot.image_url.url.startsWith('data:image/png;base64,'), '图片以 data URL 发送');
+assert.strictEqual(cBodies.length, 1, '看图不该额外调视觉模型，实际 ' + cBodies.length + ' 次');
+ok('贴的图直接进对话：一次请求，不额外调视觉模型');
+
+const vag = new Agent({
+  config: { model: 'stub', baseURL: 'http://stub/v1', apiKey: 'k' },
+  cwd: base,
+  ...dirs,
+});
+await vag.init();
+await fs.writeFile(
+  path.join(vag.workDir, 'shot.png'),
+  Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+);
+const vSeen = [];
+const cFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  const body = JSON.parse(init.body);
+  vSeen.push(body);
+  if (!body.tools) {
+    return new Response(JSON.stringify({ choices: [{ message: { content: '图里是一张训练表' } }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+  if (body.messages.some((m) => Array.isArray(m.content))) {
+    return new Response(JSON.stringify({ error: { message: 'invalid content: image_url is not supported' } }), {
+      status: 400,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+  return cSse([{ choices: [{ delta: { content: '看完了。' } }] }]);
+};
+try {
+  await vag.run('这张图是什么', { images: [{ name: 'shot.png' }] });
+} finally {
+  globalThis.fetch = cFetch;
+}
+const vLast = vSeen.at(-1);
+const vUser = vLast.messages.filter((m) => m.role === 'user').at(-1);
+assert.strictEqual(typeof vUser.content, 'string', '降级之后不该再带 image_url');
+assert.ok(
+  vUser.content.includes('图里是一张训练表'),
+  '降级应当把视觉模型的描述放进消息：' + JSON.stringify(vUser.content).slice(0, 300) + ' / 调用 ' + vSeen.length + ' 次'
+);
+assert.strictEqual(vSeen.length, 3, '主请求被拒 → 视觉模型 → 重试，共 3 次，实际 ' + vSeen.length);
+ok('模型不收图片时自动降级到视觉模型，不中断这一轮');
+
+const blindDirs = {
+  workspaceDir: path.join(base, 'bw'),
+  notebookDir: path.join(base, 'bn'),
+  memoryDir: path.join(base, 'bm'),
+  miniDir: path.join(base, '.mini-blind'),
+};
+const blindProv = saveProvider(blindDirs.miniDir, { name: 'blind', baseURL: 'http://blind.example/v1' });
+assert.ok(saveModelEntry(blindDirs.miniDir, blindProv.provider.id, { name: 'text-only', vision: false }).ok);
+const bag = new Agent({
+  config: { model: 'text-only', providerId: blindProv.provider.id, baseURL: 'http://blind.example/v1', apiKey: 'k' },
+  cwd: base,
+  ...blindDirs,
+});
+await bag.init();
+await fs.writeFile(
+  path.join(bag.workDir, 'shot.png'),
+  Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+);
+const bSeen = [];
+globalThis.fetch = async (url, init) => {
+  const body = JSON.parse(init.body);
+  const kind = !body.tools ? 'vision' : body.messages.some((m) => Array.isArray(m.content)) ? 'main-image' : 'main-text';
+  bSeen.push(kind);
+  if (kind === 'vision') {
+    return new Response(JSON.stringify({ choices: [{ message: { content: '图里是一张训练表' } }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+  const sse = 'data: ' + JSON.stringify({ choices: [{ delta: { content: 'ok' } }] }) + '\n\ndata: [DONE]\n\n';
+  return new Response(sse, { headers: { 'content-type': 'text/event-stream' } });
+};
+try {
+  await bag.run('这张图是什么', { images: [{ name: 'shot.png' }] });
+} finally {
+  globalThis.fetch = cFetch;
+}
+assert.deepStrictEqual(bSeen, ['vision', 'main-text'], '标了不能看图的模型：先视觉模型、再纯文本请求，实际 ' + bSeen.join(' → '));
+ok('标了不能看图的模型直接走视觉模型，不会先撞一次 400');
+
 const wag = mk();
 await wag.init();
 cScript = [{ tool: 'write_file', args: { path: 'out.txt', content: 'x' } }, { text: '写好了' }];

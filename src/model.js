@@ -251,7 +251,9 @@ function titleFrom(meta, events) {
   }
   if (meta?.title) return meta.title;
   const first = events.find((e) => e.type === 'user');
-  return first ? shortTitle(first.content) : '';
+  if (!first) return '';
+  if (!String(first.content || '').trim() && first.images?.length) return shortTitle(first.images[0].name);
+  return shortTitle(first.content);
 }
 
 async function readSession(file, id) {
@@ -560,7 +562,11 @@ export function foldPoint(events, start, { keepGroups = 4, minGroups = 2 } = {})
 }
 
 function toMessage(ev) {
-  if (ev.type === 'user') return { role: 'user', content: ev.content };
+  if (ev.type === 'user') {
+    const m = { role: 'user', content: ev.content };
+    if (ev.images?.length) m.images = ev.images;
+    return m;
+  }
   if (ev.type === 'assistant') return ev.message;
   if (ev.type === 'tool') return { role: 'tool', tool_call_id: ev.tool_call_id, content: ev.content };
   return null;
@@ -594,11 +600,19 @@ export function estimateText(text) {
   return Math.ceil(n);
 }
 
+/** Typical prompt cost of one inline image, used only for budget estimates. */
+export const IMAGE_TOKENS = 900;
+
 /** Rough token estimate for a message list. */
 export function estimateTokens(messages) {
   let n = 0;
   for (const m of messages) {
-    n += estimateText(m.content);
+    if (Array.isArray(m.content)) {
+      for (const part of m.content) n += part?.type === 'text' ? estimateText(part.text) : IMAGE_TOKENS;
+    } else {
+      n += estimateText(m.content);
+    }
+    if (m.images) n += m.images.length * IMAGE_TOKENS;
     if (m.tool_calls) n += estimateText(JSON.stringify(m.tool_calls));
   }
   return n;

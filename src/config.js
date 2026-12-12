@@ -153,6 +153,7 @@ function normModel(raw) {
     context: Number.isFinite(ctx) && ctx > 0 ? Math.round(ctx) : 0,
     output: Number.isFinite(out) && out > 0 ? Math.round(out) : 0,
     toolCall: raw?.toolCall !== false,
+    vision: raw?.vision !== false,
     price: raw?.price == null ? null : normPrice(raw.price),
   };
 }
@@ -481,7 +482,7 @@ export function addModels(miniDir, providerId, names) {
     const name = text(raw, 200);
     if (!name || provider.models.some((m) => m.name === name)) continue;
     if (provider.models.length >= MAX_MODELS) break;
-    provider.models.push({ name, context: 0, output: 0, toolCall: true, price: null });
+    provider.models.push({ name, context: 0, output: 0, toolCall: true, vision: true, price: null });
     added++;
   }
   ensureCurrent(reg);
@@ -495,13 +496,14 @@ export function addModels(miniDir, providerId, names) {
   return { ok: true, added, total: provider.models.length };
 }
 
-/** Context window, max output and price for a model. */
+/** Context window, max output, vision support and price for a model. */
 export function modelInfo(model, miniDir, providerId) {
   const reg = readRegistry(miniDir);
   const hit = pickIn(reg, providerId, model) || pickIn(reg, '', model);
   return {
     context: hit?.model.context || 0,
     output: hit?.model.output || 0,
+    vision: hit ? hit.model.vision !== false : true,
     price: hit?.model.price || null,
   };
 }

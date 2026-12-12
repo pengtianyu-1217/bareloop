@@ -16,7 +16,7 @@ import {
   readIndex,
   appendEntries,
 } from './model.js';
-import { toolDefinitions, createTools, jobSummary } from './tools.js';
+import { toolDefinitions, createTools, jobSummary, describeImage } from './tools.js';
 import {
   findModel,
   selectModel,
@@ -42,6 +42,7 @@ export function buildSystemPrompt({
   notebookExists,
   memoryOn,
   maxWallMin,
+  modelVision = true,
   checkpointSteps,
   repeatLimit,
   summary,
@@ -86,7 +87,10 @@ export function buildSystemPrompt({
     '- 搜索是有边界的：它只负责「定位某个具体事实或网址」，不负责盘点。要「列出/对比/盘点某一类东西」，先找结构化来源（HuggingFace、魔搭、GitHub、官方榜单页），找不到再退回搜索，并注明只是抽样。',
     '- 搜索有硬预算：一轮目标里最多 6 次，连续两次拿不到有用结果就换路（换英文关键词、换域名、换数据源），同一批词不重复试。技术类用英文词，或者「实体名 + 官方 / api / github / site:域名」。结果里是百科首页、词典、套壳聚合站却答不上问题的，一律当无效条目。',
     '- 结论来自网络就必须标来源，这是硬性要求：直接用搜索卡上的稳定编号，形状照这个来：「…未命中 1 元 [s3]。」末尾另起一行「来源：[s3] DeepSeek 定价 https://api-docs.deepseek.com/zh-cn/quick_start/pricing」。编号沿用 s1、s2，同一个来源在多处引用用同一个编号。fetch_url 取回来的页面也有编号，一样用；只有 shell 里自己抓的页面没编号，那种要给出链接。只列实际用上的来源。最终结论写在 finish 的 summary 里时，这几条一样适用。',
-    '- 用户消息里的 [文件] 名字 / [图片] 名字 是他刚传进来的附件，就在当天目录里：文件（Word / Excel / PPT / PDF / md / txt 都算）用 read_doc，图片用 read_image。看到这类标记先用工具读；docx、xlsx 这类文件只有 read_doc 解得开。',
+    ...(modelVision
+      ? ['- 用户消息里的图会直接附在消息里，你当场就能看见，不用再调 read_image。只有需要核对细节（某个数字、某一行的原文）或者同一张图后面还要再看时，才用 read_image 带上名字重新看；图片文件也留在当天目录里。']
+      : ['- 你用的这个模型不认图：用户贴的图已经由视觉模型看过，描述接在消息后面。描述不够用时，用 read_image 带上名字再看一次。']),
+    '- 用户消息里的 [文件] 名字是他刚传进来的附件，就在当天目录里：Word / Excel / PPT / PDF / md / txt 都用 read_doc，docx、xlsx 这类只有它能解开。',
     '- read_doc / read_file 读长文档会分段：一段结尾会写“接着读用 offset=…”，要看后面的内容就带 offset 再读一次。',
     '- read_file 的每一行都带行号（形如 12│代码），引用位置直接照抄那个行号。找「某个名字出现在哪些文件里」用 grep，它返回 文件:行号: 内容。',
     '- notebook_list / notebook_read / notebook_write / notebook_append：笔记本。read / write / append 不传 name 就是本会话这本；name 只给项目级笔记用。',
@@ -141,6 +145,25 @@ export function buildSystemPrompt({
 // ── support ──
 /** Tool output larger than this is written to disk and summarized in context. */
 export const TOOL_OUTPUT_LIMIT = 12000;
+
+/** Image types sent inline with a user message. */
+const IMAGE_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+};
+const IMAGE_MAX = 12 * 1024 * 1024;
+
+/** Provider wording for "this model does not take images". */
+const IMAGE_REJECT = /image|vision|multimodal|content|图片|图像|多模态/i;
+
+/** Whether any message carries an inline image. */
+function hasImagePart(m) {
+  return Array.isArray(m.content) && m.content.some((p) => p?.type === 'image_url');
+}
 
 /** Per-tool context budget; results smaller than this are not compressed. */
 export const TOOL_BUDGET = { web_search: 1200, source_read: 5000, fetch_url: 6500, grep: 9000, glob: 4000, job: 4000 };
@@ -247,7 +270,10 @@ export const SUMMARIZER =
 
 /** Render one event as a single line for the summarizer. */
 export function describe(ev) {
-  if (ev.type === 'user') return '用户：' + ev.content;
+  if (ev.type === 'user') {
+    const shots = ev.images?.length ? '（附图片 ' + ev.images.map((i) => i.name).join('、') + '）' : '';
+    return '用户：' + ev.content + shots;
+  }
   if (ev.type === 'assistant') {
     const m = ev.message || {};
     const calls = (m.tool_calls || []).map((c) => c.function?.name).join('、');
@@ -433,6 +459,7 @@ export class Agent extends EventEmitter {
     this.checkpointSteps = s.checkpointSteps;
     this.repeatLimit = s.repeatLimit;
     this.memoryOn = Boolean(s.memoryOn);
+    this.modelVision = modelInfo(this.config.model, this.miniDir, this.config.providerId).vision;
     this.toolDefs = toolsFor(this.memoryOn);
     this.closingTools = this.toolDefs.filter((d) => d.function?.name === 'finish');
     this._toolTokens = null;
@@ -508,6 +535,7 @@ export class Agent extends EventEmitter {
       notebookExists: this.notebookExists,
       memoryOn: this.memoryOn,
       maxWallMin: Math.max(1, Math.round(this.maxWallMs / 60000)),
+      modelVision: this.modelVision,
       checkpointSteps: this.checkpointSteps,
       repeatLimit: this.repeatLimit,
       summary,
@@ -564,7 +592,72 @@ export class Agent extends EventEmitter {
       messages.push({ role: 'user', content: this.pendingJobs });
       this.pendingJobs = null;
     }
+    return this.attachImages(messages, signal);
+  }
+
+  /** Resolve an attachment to the file it lives in, inside the session directory. */
+  imagePath(img) {
+    return path.join(this.workDir, String(img.name || ''));
+  }
+
+  /** Data URL for one attachment, cached per run so a step never re-reads it. */
+  async imagePart(img) {
+    const file = this.imagePath(img);
+    const hit = this.imgCache?.get(file);
+    if (hit) return hit;
+    try {
+      const st = await fs.stat(file);
+      const mime = IMAGE_MIME[path.extname(file).toLowerCase()];
+      if (!st.isFile() || !mime || st.size > IMAGE_MAX) return '';
+      const data = await fs.readFile(file);
+      const url = 'data:' + mime + ';base64,' + data.toString('base64');
+      this.imgCache?.set(file, url);
+      return url;
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * Attach images to the user message. A model that sees images gets them
+   * inline in the same request; one that does not gets the vision model's
+   * description instead.
+   */
+  async attachImages(messages, signal) {
+    for (const m of messages) {
+      if (!m.images?.length) continue;
+      const parts = [];
+      if (String(m.content || '').trim()) parts.push({ type: 'text', text: m.content });
+      for (const img of m.images) {
+        if (!this.modelVision || this.imagesRejected) {
+          parts.push({ type: 'text', text: '（图片 ' + img.name + '）' + (await this.describeShot(img, signal)) });
+          continue;
+        }
+        const url = await this.imagePart(img);
+        if (url) parts.push({ type: 'image_url', image_url: { url } });
+        else parts.push({ type: 'text', text: '（图片读不到：' + img.name + '）' });
+      }
+      delete m.images;
+      if (parts.length && parts[0].type !== 'text') parts.unshift({ type: 'text', text: '看图。' });
+      /* Text-only parts are cheaper and safer as one string. */
+      m.content = parts.every((p) => p.type === 'text') ? parts.map((p) => p.text).join('\n') : parts;
+    }
     return messages;
+  }
+
+  /** Describe one attachment with the vision model, once per run. */
+  async describeShot(img, signal) {
+    const file = this.imagePath(img);
+    const hit = this.visionCache?.get(file);
+    if (hit) return hit;
+    try {
+      const r = await describeImage({ config: this.config, file, miniDir: this.miniDir, signal });
+      const text = String(r.text || '').trim() || '（视觉模型没有说出图里有什么）';
+      this.visionCache?.set(file, text);
+      return '\n' + text;
+    } catch (err) {
+      return '（这张图读不出来：' + err.message + '）';
+    }
   }
 
   /**
@@ -859,9 +952,12 @@ export class Agent extends EventEmitter {
   }
 
   /** Run one user request to completion. */
-  async run(text, { signal } = {}) {
+  async run(text, { signal, images } = {}) {
     this.applySettings();
     await this.prepare();
+    this.imgCache = new Map();
+    this.visionCache = new Map();
+    this.imagesRejected = false;
     this.pendingJobs = await jobSummary(this.session.miniDir, this.workDir);
     this.compactCount = 0;
     this.compactAt = 0;
@@ -886,7 +982,14 @@ export class Agent extends EventEmitter {
     const nudge = (message) => {
       this.pendingNudge = this.pendingNudge ? this.pendingNudge + '\n\n' + message : message;
     };
-    await this.session.append({ type: 'user', content: text });
+    await this.session.append({
+      type: 'user',
+      content: text,
+      ...(images?.length ? { images: images.map((i) => ({ name: String(i.name || '') })).filter((i) => i.name) } : {}),
+    });
+    if (images?.length && !this.modelVision) {
+      this.emit('notice', '这个模型不认图，图交给视觉模型看过再转述');
+    }
 
     try {
       for (let n = 0; n <= this.maxSteps; n++) {
@@ -904,17 +1007,29 @@ export class Agent extends EventEmitter {
                 : '探索预算用完了';
           this.emit('notice', why + '，这一轮只让它收尾');
         }
-        const messages = await this.context({ signal });
+        let messages = await this.context({ signal });
         this.emit('thinking');
-        const out = await streamChat({
-          config: this.config,
-          messages,
-          tools: closing ? this.closingTools : this.toolDefs,
-          signal,
-          onDelta: (d) => this.emit('delta', d),
-          onRetry: (info) =>
-            this.emit('notice', '接口没通（' + info.reason + '），' + (info.delay / 1000).toFixed(1) + ' 秒后重试第 ' + info.attempt + ' 次'),
-        });
+        const send = () =>
+          streamChat({
+            config: this.config,
+            messages,
+            tools: closing ? this.closingTools : this.toolDefs,
+            signal,
+            onDelta: (d) => this.emit('delta', d),
+            onRetry: (info) =>
+              this.emit('notice', '接口没通（' + info.reason + '），' + (info.delay / 1000).toFixed(1) + ' 秒后重试第 ' + info.attempt + ' 次'),
+          });
+        let out;
+        try {
+          out = await send();
+        } catch (err) {
+          /* A text-only model rejects the image parts; fall back to the vision model. */
+          if (this.imagesRejected || !messages.some(hasImagePart) || !IMAGE_REJECT.test(String(err?.message || ''))) throw err;
+          this.imagesRejected = true;
+          this.emit('notice', '这个模型不收图片，改由视觉模型看图后转述');
+          messages = await this.context({ signal });
+          out = await send();
+        }
         const full = out.message;
         const reasoning = String(full.reasoning || '');
         const message = { role: 'assistant', content: full.content ?? '' };

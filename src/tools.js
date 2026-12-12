@@ -133,7 +133,7 @@ export const toolDefinitions = [
     function: {
       name: 'read_image',
       description:
-        '看图片：截图、照片、图表、界面、报错截图都能看，返回图里有什么。用户消息里的 [图片] 用它看；也可以带一个问题，只问图里某处。png/jpg/webp/gif/bmp，太大的图会自动缩一次。',
+        '看图片文件：截图、照片、图表、界面、报错截图都能看，返回图里有什么。用户刚贴的图已经在消息里，直接看就行，不用调它；只有要核对细节（某个数字、某一行原文）或者回头看更早的图时才用。png/jpg/webp/gif/bmp，太大的图会自动缩一次。',
       parameters: {
         type: 'object',
         properties: {

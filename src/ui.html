@@ -139,6 +139,12 @@
     background: var(--card); border: 1px solid var(--rule); border-radius: 12px 12px 4px 12px;
     padding: 9px 13px; font-size: 14.5px; line-height: 1.65; white-space: pre-wrap; word-break: break-word;
   }
+  .msg.user .u-shots { display: flex; flex-wrap: wrap; gap: 6px; }
+  .msg.user .u-shots + .u-text { margin-top: 8px; }
+  .msg.user .u-shots img {
+    display: block; max-width: 240px; max-height: 240px; border-radius: 8px;
+    border: 1px solid var(--rule); cursor: zoom-in;
+  }
   .msg.assistant { align-self: stretch; }
   .md { word-break: break-word; }
   .md > *:first-child { margin-top: 0; }
@@ -273,6 +279,20 @@
   }
   .approve button.yes { border-color: var(--accent-line); color: var(--accent); }
   .approve button:hover { background: var(--wash-2); }
+
+  /* 已上传、等着跟消息一起发出去的图片 */
+  .pending { display: flex; flex-wrap: wrap; gap: 9px; margin: 0 2px 8px; }
+  .pending .shot { position: relative; }
+  .pending .shot img {
+    display: block; width: 64px; height: 64px; object-fit: cover;
+    border-radius: 8px; border: 1px solid var(--rule); background: var(--wash-2);
+  }
+  .pending .shot button {
+    position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; padding: 0;
+    border-radius: 50%; border: 1px solid var(--rule); background: var(--paper);
+    color: var(--muted); font: inherit; font-size: 11px; line-height: 15px; cursor: pointer;
+  }
+  .pending .shot button:hover { color: var(--ink); border-color: var(--wash-5); }
 
   .panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(360px, 88vw); background: var(--card); border-left: 1px solid var(--rule); z-index: 30; display: flex; flex-direction: column; box-shadow: var(--shadow-panel); }
   .panel-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 15px 16px 11px; border-bottom: 1px solid var(--rule-soft); }
@@ -493,6 +513,7 @@
 <div class="composer">
   <div class="wrap">
     <div class="approve" id="approve" hidden></div>
+    <div class="pending" id="pending" hidden></div>
     <div class="stats" id="stats" hidden></div>
     <form id="form">
       <div class="box">
@@ -591,6 +612,8 @@
           <label class="cfg-row"><span>最大输出（token）</span><input id="cfg-output" type="number" min="0" step="1000" inputmode="numeric" placeholder="未知"></label>
         </div>
         <label class="cfg-row"><span>支持工具调用</span><select id="cfg-toolcall"><option value="on">是</option><option value="off">否</option></select></label>
+        <label class="cfg-row"><span>能看图</span><select id="cfg-vision"><option value="on">是</option><option value="off">否</option></select></label>
+        <div class="cfg-note">不能看图的模型，贴的图会先由视觉模型看一遍，再把描述交给它。</div>
         <div class="cfg-note">单价 · 元/百万 token，用来折算花费（选填，三项一起填）</div>
         <div class="cfg-prices">
           <label class="cfg-row"><span>输入</span><input id="cfg-in" type="number" min="0" step="0.01" inputmode="decimal" placeholder="—"></label>
@@ -701,7 +724,8 @@
   var $ = function (id) { return document.getElementById(id); };
   var stream = $('stream'), log = $('log'), input = $('input'), form = $('form');
   var sendBtn = $('send'), stopBtn = $('stop'), statusEl = $('status');
-  var fileInput = $('file'), attachBtn = $('attach');
+  var fileInput = $('file'), attachBtn = $('attach'), pendingEl = $('pending');
+  var pending = [];
   var titleEl = $('title'), titleInput = $('title-input'), modelEl = $('model');
   var modelBtn = $('model-btn'), modelMenu = $('model-menu'), modelList = $('model-list'), modelSearch = $('model-search');
   var whereEl = $('where');
@@ -853,9 +877,33 @@
     curRound.after.appendChild(last);
   }
 
-  function addUser(text) {
+  function fileUrl(name) {
+    return withToken('/api/file?raw=1&path=' + encodeURIComponent(name));
+  }
+
+  function addUser(text, images) {
     var n = node('div', 'msg user');
-    n.textContent = text;
+    if (images && images.length) {
+      var shots = node('div', 'u-shots');
+      images.forEach(function (img) {
+        var a = document.createElement('a');
+        a.href = fileUrl(img.name);
+        a.target = '_blank';
+        a.rel = 'noopener';
+        var im = document.createElement('img');
+        im.src = fileUrl(img.name);
+        im.alt = img.name;
+        im.loading = 'lazy';
+        a.appendChild(im);
+        shots.appendChild(a);
+      });
+      n.appendChild(shots);
+    }
+    if (text) {
+      var t = node('div', 'u-text');
+      t.textContent = text;
+      n.appendChild(t);
+    }
     if (curRound) curRound.box.insertBefore(n, curRound.proc);
     else log.appendChild(n);
     toBottom();
@@ -1187,7 +1235,7 @@
       var hasDone = false;
       round.forEach(function (item) {
         if (item.kind === 'reasoning') addThink(item.text, false);
-        else if (item.kind === 'user') addUser(item.text);
+        else if (item.kind === 'user') addUser(item.text, item.images);
         else if (item.kind === 'assistant') {
           var wrap = node('div', 'msg assistant');
           var body = node('div', 'md');
@@ -1234,7 +1282,7 @@
         closeAssistant();
         lastTool = null;
         beginRound();
-        addUser(m.text);
+        addUser(m.text, m.images);
         setRunning(true);
         setStatus('思考中', true);
         break;
@@ -1431,8 +1479,36 @@
         addNotice('上传失败：' + ((res.data && res.data.error) || '未知原因'), true);
         return;
       }
-      appendFileLine(res.data.name);
+      var name = res.data.name;
+      if (IMAGE_RE.test(name)) {
+        pending.push({ name: name });
+        renderPending();
+      } else {
+        appendFileLine(name);
+      }
     }).then(function () { uploadBusy(false); });
+  }
+
+  function renderPending() {
+    pendingEl.innerHTML = '';
+    pendingEl.hidden = !pending.length;
+    pending.forEach(function (p, i) {
+      var box = node('div', 'shot');
+      var im = document.createElement('img');
+      im.src = fileUrl(p.name);
+      im.alt = p.name;
+      box.appendChild(im);
+      var x = node('button');
+      x.type = 'button';
+      x.textContent = '×';
+      x.title = '移除';
+      x.addEventListener('click', function () {
+        pending.splice(i, 1);
+        renderPending();
+      });
+      box.appendChild(x);
+      pendingEl.appendChild(box);
+    });
   }
   attachBtn.addEventListener('click', function () { fileInput.click(); });
   fileInput.addEventListener('change', function () {
@@ -1502,10 +1578,13 @@
   form.addEventListener('submit', function (e) {
     e.preventDefault();
     var text = input.value.trim();
-    if (!text) return;
+    if (!text && !pending.length) return;
+    var images = pending.map(function (p) { return p.name; });
     input.value = '';
+    pending = [];
+    renderPending();
     autosize();
-    api('/api/run', { text: text }).then(function (r) {
+    api('/api/run', { text: text, images: images }).then(function (r) {
       if (!r.ok) addNotice('发送失败：' + (r.data.error || '未知原因'), true);
     });
     input.focus();
@@ -1783,7 +1862,7 @@
       models = [];
       catalogState.providers.forEach(function (p) {
         p.models.forEach(function (m) {
-          models.push({ name: m.name, provider: p.id, providerName: p.name, toolCall: m.toolCall });
+          models.push({ name: m.name, provider: p.id, providerName: p.name, toolCall: m.toolCall, vision: m.vision });
         });
       });
       if (!currentModel && catalogState.current) {
@@ -1822,10 +1901,15 @@
         var on = isCurrent(g.provider.id, m.name);
         var row = node('button', 'mm-item' + (on ? ' on' : ''));
         row.type = 'button';
-        row.title = m.name + (m.toolCall === false ? '（不支持工具调用）' : '');
+        row.title = m.name + (m.toolCall === false ? '（不支持工具调用）' : '') + (m.vision === false ? '（不能看图，贴图先由视觉模型看）' : '');
         var nm = node('span', 'mm-name');
         nm.textContent = m.name;
         row.appendChild(nm);
+        if (m.vision === false) {
+          var vtag = node('span', 'mm-tag');
+          vtag.textContent = '无视觉';
+          row.appendChild(vtag);
+        }
         if (m.toolCall === false) {
           var tag = node('span', 'mm-tag');
           tag.textContent = '无工具';
@@ -1884,7 +1968,7 @@
   var cfgBase = $('cfg-base'), cfgKey = $('cfg-key');
   var cfgModelList = $('cfg-model-list'), cfgModelForm = $('cfg-model-form');
   var cfgModel = $('cfg-model'), cfgContext = $('cfg-context'), cfgOutput = $('cfg-output');
-  var cfgToolCall = $('cfg-toolcall'), cfgProviderNote = $('cfg-provider-note');
+  var cfgToolCall = $('cfg-toolcall'), cfgVision = $('cfg-vision'), cfgProviderNote = $('cfg-provider-note');
   var cfgIn = $('cfg-in'), cfgCached = $('cfg-cached'), cfgOut = $('cfg-out');
   var cfgApproval = $('cfg-approval');
   var editingProvider = '';
@@ -2137,6 +2221,7 @@
       if (m.output) bits.push(fmtTokens(m.output) + ' 输出');
       if (m.price) bits.push('¥' + m.price.in + '/' + m.price.cached + '/' + m.price.out);
       if (m.toolCall === false) bits.push('无工具');
+      if (m.vision === false) bits.push('无视觉');
       var meta = node('span', 'cm-meta');
       meta.textContent = bits.join(' · ');
       row.appendChild(dot);
@@ -2176,6 +2261,7 @@
     cfgContext.value = m && m.context ? m.context : '';
     cfgOutput.value = m && m.output ? m.output : '';
     cfgToolCall.value = m && m.toolCall === false ? 'off' : 'on';
+    cfgVision.value = m && m.vision === false ? 'off' : 'on';
     cfgIn.value = m && m.price ? m.price.in : '';
     cfgCached.value = m && m.price ? m.price.cached : '';
     cfgOut.value = m && m.price ? m.price.out : '';
@@ -2288,6 +2374,7 @@
       context: Number(cfgContext.value) || 0,
       output: Number(cfgOutput.value) || 0,
       toolCall: cfgToolCall.value !== 'off',
+      vision: cfgVision.value !== 'off',
       price: price,
     };
     if (editingModel) model.original = editingModel;

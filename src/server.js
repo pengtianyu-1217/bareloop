@@ -199,6 +199,7 @@ export function catalogPayload(miniDir) {
         context: m.context,
         output: m.output,
         toolCall: m.toolCall,
+        vision: m.vision !== false,
         price: m.price,
       })),
     })),
@@ -504,7 +505,13 @@ export class ServerState {
     return usable.slice(-limit).map((round) =>
       round
         .flatMap((ev) => {
-          if (ev.type === 'user') return { kind: 'user', text: String(ev.content ?? '') };
+          if (ev.type === 'user') {
+            return {
+              kind: 'user',
+              text: String(ev.content ?? ''),
+              images: Array.isArray(ev.images) ? ev.images.map((i) => ({ name: i.name })) : [],
+            };
+          }
           if (ev.type === 'assistant') {
             const calls = ev.message?.tool_calls || [];
             for (const c of calls) names.set(c.id, c.function?.name || '?');
@@ -532,13 +539,13 @@ export class ServerState {
     const a = this.agents.get(sid);
     if (!a || this.runs.has(sid)) return;
     const q = this.queueOf(sid);
-    const text = q.shift();
-    if (!text) return;
+    const job = q.shift();
+    if (!job) return;
     const id = ++this.seq;
     const controller = new AbortController();
-    this.runs.set(sid, { id, controller, text });
-    this.emit({ type: 'run-start', session: sid, id, text });
-    a.run(text, { signal: controller.signal })
+    this.runs.set(sid, { id, controller, job });
+    this.emit({ type: 'run-start', session: sid, id, text: job.text, images: job.images || [] });
+    a.run(job.text, { signal: controller.signal, images: job.images })
       .catch((err) => this.emit({ type: 'error', session: sid, run: id, message: err?.message || String(err) }))
       .finally(async () => {
         this.runs.delete(sid);
@@ -732,12 +739,20 @@ export function createRouter({ config, state, miniDir, cwd, port, host, token, h
         const a = await state.takeAgent(res, sid);
         if (!a) return;
         const text = String(body.text || '').trim();
-        if (!text) return json(res, { ok: false, error: '内容为空' }, 400);
+        const images = [];
+        for (const raw of Array.isArray(body.images) ? body.images : []) {
+          const name = safeName(String(raw || ''));
+          const mime = RAW_MIME[path.extname(name).toLowerCase()] || '';
+          if (!name || !mime.startsWith('image/')) continue;
+          const target = resolveInside(a.workDir, name);
+          if (target && (await exists(target))) images.push({ name });
+        }
+        if (!text && !images.length) return json(res, { ok: false, error: '内容为空' }, 400);
         const target = a.session.id;
         const q = state.queueOf(target);
-        q.push(text);
+        q.push({ text, images });
         const queued = state.runs.has(target);
-        state.emit({ type: 'queued', session: target, text, queued, ahead: q.length });
+        state.emit({ type: 'queued', session: target, text, images, queued, ahead: q.length });
         state.pump(target);
         return json(res, { ok: true, session: target, queued, ahead: q.length });
       }

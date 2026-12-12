@@ -9,19 +9,7 @@
 ## 三步装上
 
 1. **Node 18.17 以上**（内核用了 `AbortSignal.any`）。没有的话：`winget install OpenJS.NodeJS.LTS`
-2. **一条命令装**：在你想要的目录里开终端跑这一行，源码、依赖和启动器都落在**当前目录**下。
-
-```powershell
-$z="$env:TEMP\bareloop.zip";$d="$env:TEMP\bareloop-src";ri $d -Recurse -Force -EA 0;irm https://codeload.github.com/pengtianyu-1217/bareloop/zip/refs/heads/main -OutFile $z;Expand-Archive $z $d -Force;& "$d\bareloop-main\install.ps1" -Local;ri $z,$d -Recurse -Force -EA 0
-```
-
-这一行取的是仓库压缩包，再把包里的 `install.ps1` 跑起来（`-Local` 用包里的源码，不再重新下载一次），拿到的永远是 `main` 最新提交。几点都是踩过的：**先落到文件再执行**，脚本带 UTF-8 BOM（不带的话 Windows PowerShell 按 ANSI 读，中文全乱），而 `irm … | iex` 会把 BOM 当成命令名、`param()` 跟着失效；**不走 jsDelivr**，它的 `@main` 分支解析缓存 12 小时，推完新提交还在发旧脚本（分支和文件级 purge 两轮都没用，实测仍是旧版），发出去的命令就会按上一版的行为装；`raw.githubusercontent.com` 在国内常年超时（实测 20 秒无响应），codeload 实测 1.9 秒 / 196 KB。整条空目录实测 4.2 秒，临时文件自己删掉。
-
-跑完当前目录下多一个 `bareloop/`：`mini/`、`docs/`、`node_modules/`，加上两个入口 `bareloop.exe`（9 KB）和 `bareloop-web.cmd`。再跑一次是更新——代码覆盖，`.mini/`、`workspace/`、`notebook/`、`memory/` 不动。可选参数：`-Dir <目录>`、`-Local`（用当前目录的源码装）、`-Path`（顺手把安装目录加进用户 PATH）。
-
-3. **配模型**（下一节），然后双击 `bareloop.exe`。
-
-不想跑脚本，手动也是三行：
+2. **取下来**：克隆下来就是完整目录，`bareloop.exe` 跟着仓库一起来，不用编译。
 
 ```bash
 git clone https://github.com/pengtianyu-1217/bareloop
@@ -29,26 +17,29 @@ cd bareloop
 npm install
 ```
 
+`bareloop.exe` 和 `bareloop-web.cmd` 就在仓库根目录，是提交进来的编译产物，所以拿到目录就能双击。`node_modules/` 不进库，`npm install` 这一步省不掉——只装 `chalk` 和 `yaml` 两个包，无传递依赖。
+
+拉下来的目录本身就是运行目录：`mini/`、`docs/`、`node_modules/`、`bareloop.exe`、`bareloop-web.cmd`。`.gitignore` 已经把 `node_modules/`、`.mini/`、`workspace/`、`notebook/`、`memory/`、`eval/` 排除在外，运行期产物不会弄脏 `git status`。
+
+3. **双击 `bareloop.exe`**：第一次会问服务地址、密钥、模型名三行，存进 `.mini/provider.json`，以后直接进。要网页界面就双击 `bareloop-web.cmd`。
+
 ## 配模型
 
-仓库里没有任何密钥，这一步躲不开。三种方式，优先级从高到低：
+仓库里没有任何密钥，这一步躲不开。第一次双击会问，也可以走下面任意一条，优先级从高到低：
 
-**a. 环境变量**
-```powershell
-$env:MINI_BASE_URL='https://api.example.com/v1'
-$env:MINI_API_KEY='你的密钥'
-$env:MINI_MODEL='支持工具调用的模型名'
-```
+**a. 第一次双击时填**（默认）：服务地址、密钥、模型名三行，密钥输入时不回显，写完存进 `.mini/provider.json`。要改就删掉这个文件再双击，或者走 b。
 
-**b. 网页界面里填**：双击 `bareloop-web.cmd` → 设置面板「模型服务」，存到 `.mini/provider.json`（权限 600）。改模型时可以留空密钥，沿用上次的。这条路要有配置才进得去——完全没有模型配置时服务直接退出，所以第一次走 a 或 c。
+**b. 网页界面里填**：设置面板「模型服务」，存到同一个 `.mini/provider.json`（权限 600）。改模型时可以留空密钥，沿用上次的。
 
-**c. 读本机 MiniMax 配置**：`~/.minimax/config.yaml` 里 `custom_provider` 下由 `MINI_PROVIDER` 指定的一段（默认 `commandcode`），路径可用 `MINI_CONFIG` 改。
+**c. 环境变量**：`MINI_BASE_URL` / `MINI_API_KEY` / `MINI_MODEL` 三个都设了就优先用它们，适合写进启动脚本或容器，不需要交互。
+
+**d. 读本机 MiniMax 配置**：`~/.minimax/config.yaml` 里 `custom_provider` 下由 `MINI_PROVIDER` 指定的一段（默认 `commandcode`），路径可用 `MINI_CONFIG` 改。装过 MiniMax 客户端的机器上这条路直接可用，双击不会问任何东西。
 
 模型服务要兼容 OpenAI 的 `/chat/completions`，并且支持 `tools` 调用和流式返回；不支持的话第一轮就停住。
 
 ## 启动
 
-安装目录里有两个入口，名字就是答案：
+目录里有两个入口，名字就是答案：
 
 | 双击 | 得到什么 |
 | --- | --- |
@@ -63,11 +54,17 @@ bareloop.exe web          # 网页，起来后自动开浏览器
 bareloop.exe --dir D:\项目 # 数据写到别处
 ```
 
-`bareloop.exe` 是 9 KB 的转发桩：找 `node.exe` → 起 `mini/index.js` 或 `mini/server.js` → 等它退出。它**不是** Node 运行时（那种单文件要 100 MB），所以改内核代码不用重编它；`launcher/bareloop.cs` 是它的源码，安装脚本用系统自带的 `csc.exe` 现场编译，平时不用碰。缺 `csc.exe` 时等价命令是 `node mini/index.js` 和 `node mini/server.js`。
+`bareloop.exe` 是 12 KB 的转发桩：找 `node.exe` → 起 `mini/index.js` 或 `mini/server.js` → 等它退出。它**不是** Node 运行时（那种单文件要 100 MB），所以改内核代码不用重编它。`launcher/bareloop.cs` 是它的源码，改完要重编一次（Windows 自带编译器，不用装别的）：
+
+```powershell
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe /codepage:65001 /out:bareloop.exe /r:System.Management.dll launcher\bareloop.cs
+```
+
+exe 不在或者编译不了也能跑：`node mini/index.js`（终端）、`node mini/server.js`（网页）。
 
 `workspace/`、`notebook/`、`memory/`、`.mini/` 都在**程序所在目录**：双击、快捷方式、从别的目录调用都一样，整个文件夹拷走就能接着用；`--dir` 可以把数据写到别处。终端里 `Ctrl+C` 只中断当前这一轮。
 
-网页模式先探端口：那个端口上已经有一个 bareloop 在跑就直接开它，不会再起第二个（否则第二次双击只会看到 `EADDRINUSE` 一闪而过）。exe 没有代码签名，首次运行 Windows 会提示「未知发布者」，选「仍要运行」。
+网页模式先探端口：那个端口上已经有一个 bareloop 在跑就直接开它，不会再起第二个（否则第二次双击只会看到 `EADDRINUSE` 一闪而过）；浏览器是等端口真的绑上才打开，不是盲等 1.5 秒。双击时如果内核报错退出，窗口会停住等你按回车，不会一闪就关。exe 没有代码签名，首次运行 Windows 会提示「未知发布者」，选「仍要运行」。
 
 ## 实现上的取舍
 

@@ -12,8 +12,10 @@
 2. **一条命令装**：源码、依赖、启动器 `bareloop.exe` 都装好，并写进用户 PATH。
 
 ```powershell
-irm https://raw.githubusercontent.com/pengtianyu-1217/bareloop/main/install.ps1 | iex
+$f="$env:TEMP\bareloop-setup.ps1"; irm https://cdn.jsdelivr.net/gh/pengtianyu-1217/bareloop@main/install.ps1 -OutFile $f; & $f; Remove-Item $f
 ```
+
+两点都是踩过的：**先下载再执行**，因为脚本带 UTF-8 BOM（不带的话 Windows PowerShell 按 ANSI 读，中文全乱），而 `irm … | iex` 会把 BOM 当成命令名、`param()` 跟着失效；**用 jsDelivr 而不是 raw.githubusercontent.com**，后者在国内常年超时（实测 20 秒无响应，jsDelivr 679 毫秒返回）。
 
 默认装在 `%LOCALAPPDATA%\bareloop`；再跑一次就是更新——代码覆盖，`.mini/`、`workspace/`、`notebook/`、`memory/` 不动。可选参数：`-Dir <目录>`、`-NoPath`、`-Local`（用当前目录的源码装）。
 

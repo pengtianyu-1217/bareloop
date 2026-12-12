@@ -1,4 +1,5 @@
 ﻿# bareloop 一条命令安装：取源码、装依赖、编译启动器、写进用户 PATH。
+# 远程安装要「先下载再执行」，别用 irm | iex：这个文件带 UTF-8 BOM，pipe 给 iex 会把 BOM 当成命令名，param() 也就不生效了。
 # 用法（本地有源码时）：
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
 # 可选参数：-Dir <安装目录> -NoPath -Local（用当前目录的源码，不下载）

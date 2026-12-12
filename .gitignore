@@ -10,3 +10,10 @@ workspace/
 # 运行期计划与长期记忆
 notebook/
 memory/
+
+# 本地跑批与评测产物（跑批会生成工作区、日志，甚至 secrets.env；磁盘上留着，不进库）
+eval/
+
+# 临时脚本与日志
+tmp-*
+*.log

@@ -508,6 +508,29 @@ export function modelInfo(model, miniDir, providerId) {
   };
 }
 
+/** GET {baseURL}/models with a short timeout; returns model ids. */
+export async function listRemoteModels(baseURL, apiKey) {
+  const url = String(baseURL || '').replace(/\/+$/, '') + '/models';
+  const headers = apiKey ? { Authorization: 'Bearer ' + apiKey } : {};
+  const started = Date.now();
+  let res;
+  try {
+    res = await fetch(url, { headers, signal: AbortSignal.timeout(10000) });
+  } catch (err) {
+    const code = err?.cause?.code || err?.cause?.errors?.[0]?.code || '';
+    throw new Error('连不上接口' + (code ? '（' + code + '）' : '') + '：' + url);
+  }
+  if (!res.ok) throw new Error('接口返回 ' + res.status + '：' + (await res.text()).slice(0, 200));
+  const data = await res.json();
+  const rows = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
+  const names = rows
+    .map((m) => (typeof m === 'string' ? m : m?.id))
+    .map((s) => String(s || '').trim())
+    .filter(Boolean);
+  if (!names.length) throw new Error('接口没有返回模型列表');
+  return { names: [...new Set(names)], ms: Date.now() - started };
+}
+
 /** Price table keyed by model name; the current provider wins on duplicates. */
 export function pricingTable(miniDir) {
   const reg = readRegistry(miniDir);
@@ -913,8 +936,30 @@ export async function runSetup({ miniDir, force = false, input = process.stdin, 
       const baseURL = (rawBase || guess.baseURL || '').replace(/\/+$/, '');
       const keyHint = guess.apiKey ? '回车沿用已存的' : '本地服务可留空';
       const apiKey = (await line('密钥', keyHint, true, 'sk-...，输入不回显')) || guess.apiKey || '';
-      const rawModel = await line('模型名', guess.model || '', false, '供应商文档里的模型 id');
-      const model = rawModel || guess.model || '';
+
+      let model = '';
+      if (baseURL) {
+        say('  读取模型列表…');
+        let names = null;
+        try {
+          names = (await listRemoteModels(baseURL, apiKey)).names;
+        } catch {
+          names = null;
+        }
+        if (names && names.length) {
+          const shown = names.slice(0, 30);
+          say('  接口里的模型：');
+          shown.forEach((n, i) => say('    [' + (i + 1) + '] ' + n));
+          if (names.length > shown.length) say('    还有 ' + (names.length - shown.length) + ' 个，直接输入 id');
+          const pick = await line('模型（编号或 id）', guess.model || '', false, '1');
+          const idx = Number(pick);
+          model = Number.isInteger(idx) && idx >= 1 && idx <= names.length ? names[idx - 1] : pick || guess.model || '';
+        } else {
+          say('  （读不到模型列表，直接输入模型名）');
+          const rawModel = await line('模型名', guess.model || '', false, '供应商文档里的模型 id');
+          model = rawModel || guess.model || '';
+        }
+      }
 
       if (!baseURL || !model) {
         say('');

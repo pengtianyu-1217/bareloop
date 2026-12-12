@@ -2,9 +2,24 @@
 import readline from 'node:readline';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import chalk from 'chalk';
 import { Agent } from './agent.js';
-import { loadConfig, runSetup, catalog, DEFAULTS, RULES, limits, saveSettings } from './config.js';
+import {
+  loadConfig,
+  runSetup,
+  catalog,
+  listRemoteModels,
+  saveProvider,
+  deleteProvider,
+  saveModelEntry,
+  deleteModelEntry,
+  addModels,
+  DEFAULTS,
+  RULES,
+  limits,
+  saveSettings,
+} from './config.js';
 import { oneLine, briefOf, exists } from './util.js';
 
 // ── render ──
@@ -72,7 +87,7 @@ const ICON = {
   web_search: '⌕', fetch_url: '↗',
   finish: '✔',
 };
-const COMMANDS = ['/new', '/sessions', '/resume', '/history', '/model', '/set', '/exit'];
+const COMMANDS = ['/new', '/sessions', '/resume', '/history', '/model', '/provider', '/set', '/exit'];
 
 // Terminal-editable settings: runtime parameters only. Theme and accent are
 // web UI options; providers and models live in .mini/models.json.
@@ -139,6 +154,7 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   const today = await agent.prepare();
   const state = { running: false, controller: null, closed: false, closing: false, lastCtrlC: 0, steps: 0, runStart: 0, gap: false };
   let awaiting = null; // 正在等用户回答的工具审批
+  let picker = null; // 正在选择模型：{ query }
   const queue = [];
   const rl = readline.createInterface({ input, output: out, prompt: '', historySize: 500 });
   const rounds = () => roundsOf(agent.session.events).filter((r) => r.some((e) => e.type === 'user'));
@@ -255,6 +271,233 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   }
   const say = (color, label, text) => write(color(label + '│ ') + oneLine(text, 200) + '\n');
 
+  // ── 模型与服务商 ────────────────────────────────────────────
+  function flatModels() {
+    const flat = [];
+    for (const provider of catalog(agent.miniDir).providers) {
+      for (const model of provider.models) flat.push({ provider, model });
+    }
+    return flat;
+  }
+
+  function resolveModels(flat, ref) {
+    const a = String(ref || '').trim();
+    const n = Number(a);
+    if (Number.isInteger(n) && n >= 1 && n <= flat.length) return [flat[n - 1]];
+    const slash = a.indexOf('/');
+    const providerName = slash > 0 ? a.slice(0, slash) : '';
+    const modelName = slash > 0 ? a.slice(slash + 1) : a;
+    const exact = flat.filter(
+      (it) => it.model.name === modelName && (!providerName || it.provider.name === providerName || it.provider.id === providerName)
+    );
+    if (exact.length || !modelName) return exact;
+    const q = modelName.toLowerCase();
+    return flat.filter((it) => it.model.name.toLowerCase().includes(q));
+  }
+
+  function resolveProviders(ref) {
+    const list = catalog(agent.miniDir).providers;
+    const a = String(ref || '').trim();
+    const n = Number(a);
+    if (Number.isInteger(n) && n >= 1 && n <= list.length) return [list[n - 1]];
+    return list.filter((p) => p.name === a || p.id === a);
+  }
+
+  /** Keep agent.config in step with the registry after add / delete / edit. */
+  async function ensureCurrentModel() {
+    const reg = catalog(agent.miniDir);
+    if (!reg.current) {
+      write(chalk.yellow('  现在没有可用模型了，先 /provider add 或 /model add\n'));
+      return false;
+    }
+    if (reg.current.provider === agent.config.providerId && reg.current.model === agent.config.model) return true;
+    const r = await agent.setModel(reg.current.model, reg.current.provider);
+    if (r.ok) write(chalk.dim('  已切到 ' + reg.current.model + '\n'));
+    return r.ok;
+  }
+
+  /** Apply edited endpoint values when the changed provider is the active one. */
+  function applyProvider(provider) {
+    if (agent.config.source === 'env' || agent.config.providerId !== provider.id) return;
+    agent.config.baseURL = provider.baseURL;
+    agent.config.apiKey = provider.apiKey;
+    agent.config.providerName = provider.name;
+  }
+
+  function renderModels() {
+    const flat = flatModels();
+    if (!flat.length) {
+      return write(chalk.dim('  还没有模型。用 /model add <id>，或到网页「设置 → 模型」添加。\n'));
+    }
+    write('\n' + chalk.bold('  模型') + '\n');
+    write(chalk.dim('  /model 打开选择 · /model <关键字> 直接筛 · add <id> · del <编号>') + '\n');
+    const tok = (n) => (n >= 1000 ? Math.round(n / 1000) + 'k' : String(n));
+    const LIMIT = 20;
+    let shown = 0;
+    let group = '';
+    for (let i = 0; i < flat.length && shown < LIMIT; i++) {
+      const it = flat[i];
+      const active = it.provider.id === agent.config.providerId && it.model.name === agent.config.model;
+      if (it.provider.id !== group) {
+        group = it.provider.id;
+        write('  ' + chalk.dim(it.provider.name) + (group === agent.config.providerId ? chalk.green('  ● 当前') : '') + '\n');
+      }
+      const bits = [];
+      if (it.model.context) bits.push(tok(it.model.context) + ' 窗口');
+      if (it.model.output) bits.push(tok(it.model.output) + ' 输出');
+      if (it.model.toolCall === false) bits.push('无工具');
+      if (it.model.vision === false) bits.push('无视觉');
+      write(
+        '    ' + chalk.dim('[' + (i + 1) + '] ') + (active ? chalk.green('● ') : '  ') + chalk.cyan(it.model.name) +
+          (bits.length ? chalk.dim('  ' + bits.join(' · ')) : '') + '\n'
+      );
+      shown++;
+    }
+    if (flat.length > shown) write(chalk.dim('    … 还有 ' + (flat.length - shown) + ' 个，用 /model <关键字> 过滤\n'));
+    return write(chalk.dim('  服务商用 /provider 管理 · /model add /model del\n\n'));
+  }
+
+  function addModel(spec) {
+    const reg = catalog(agent.miniDir);
+    let provider = reg.providers.find((p) => p.id === agent.config.providerId) || reg.providers[0];
+    let name = String(spec || '').trim();
+    const slash = name.indexOf('/');
+    if (slash > 0) {
+      const found = reg.providers.find((p) => p.name === name.slice(0, slash) || p.id === name.slice(0, slash));
+      if (found) {
+        provider = found;
+        name = name.slice(slash + 1);
+      }
+    }
+    if (!provider) return write(chalk.yellow('  还没有服务商。先 /provider add <名称> <地址> [密钥]\n'));
+    if (!name) return write(chalk.yellow('  用法：/model add <模型 id>，或 /model add <服务商>/<模型 id>\n'));
+    const r = saveModelEntry(agent.miniDir, provider.id, { name });
+    if (!r.ok) return write(chalk.yellow('  ' + r.reason + '\n'));
+    return write(chalk.green('  已添加 ') + provider.name + ' · ' + name + '\n');
+  }
+
+  async function delModel(ref) {
+    if (!String(ref || '').trim()) return write(chalk.yellow('  用法：/model del <编号 | 模型名>\n'));
+    const flat = flatModels();
+    const hits = resolveModels(flat, ref);
+    if (!hits.length) return write(chalk.yellow('  没有这个模型：' + (ref || '') + '\n'));
+    if (hits.length > 1) {
+      write(chalk.yellow('  匹配到 ' + hits.length + ' 个，写编号或更精确的名字：\n'));
+      for (const it of hits.slice(0, 15)) write(chalk.dim('    [' + (flat.indexOf(it) + 1) + '] ' + it.provider.name + '/' + it.model.name + '\n'));
+      if (hits.length > 15) write(chalk.dim('    … 共 ' + hits.length + ' 个\n'));
+      return;
+    }
+    const hit = hits[0];
+    const r = deleteModelEntry(agent.miniDir, hit.provider.id, hit.model.name);
+    if (!r.ok) return write(chalk.yellow('  ' + r.reason + '\n'));
+    await ensureCurrentModel();
+    return write(chalk.green('  已删除 ') + hit.provider.name + ' · ' + hit.model.name + '\n');
+  }
+
+  function renderProviders() {
+    const reg = catalog(agent.miniDir);
+    if (!reg.providers.length) {
+      return write(chalk.dim('  还没有服务商。/provider add <名称> <地址> [密钥]\n'));
+    }
+    write('\n' + chalk.bold('  服务商') + chalk.dim('   /provider test|fetch|del <编号> · set <编号> name= url= key=') + '\n');
+    reg.providers.forEach((p, i) => {
+      const on = p.id === agent.config.providerId;
+      write(
+        '  ' + chalk.dim('[' + (i + 1) + '] ') + (on ? chalk.green('● ') : '  ') + chalk.cyan(p.name) +
+          chalk.dim('  ' + p.baseURL) + '\n' +
+          '      ' + chalk.dim((p.apiKey ? '有密钥' : '无密钥') + ' · ' + p.models.length + ' 个模型' + (on ? ' · 正在用' : '')) + '\n'
+      );
+    });
+    return write('\n');
+  }
+
+  function addProvider(args) {
+    const [name, baseURL, apiKey] = String(args || '').trim().split(/\s+/);
+    if (!name || !baseURL) return write(chalk.yellow('  用法：/provider add <名称> <地址> [密钥]\n'));
+    const r = saveProvider(agent.miniDir, { name, baseURL, apiKey: apiKey || '' });
+    if (!r.ok) return write(chalk.yellow('  ' + r.reason + '\n'));
+    const idx = catalog(agent.miniDir).providers.findIndex((p) => p.id === r.provider.id) + 1;
+    return write(chalk.green('  已添加服务商 ') + r.provider.name + chalk.dim(' · /provider fetch ' + idx + ' 拉模型\n'));
+  }
+
+  async function setProvider(args) {
+    const parts = String(args || '').trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) return write(chalk.yellow('  用法：/provider set <编号> name= url= key=\n'));
+    const ref = parts.shift();
+    const hits = resolveProviders(ref);
+    if (hits.length !== 1) {
+      return write(chalk.yellow(hits.length ? '  编号或名称更精确些\n' : '  没有这个服务商：' + (ref || '') + '\n'));
+    }
+    const p = hits[0];
+    const patch = {};
+    for (const tok of parts) {
+      const eq = tok.indexOf('=');
+      if (eq < 0) continue;
+      const key = tok.slice(0, eq).toLowerCase();
+      const value = tok.slice(eq + 1);
+      if (key === 'name') patch.name = value;
+      else if (key === 'url' || key === 'baseurl') patch.baseURL = value;
+      else if (key === 'key' || key === 'apikey') patch.apiKey = value;
+    }
+    if (!Object.keys(patch).length) return write(chalk.yellow('  用法：/provider set <编号> name= url= key=\n'));
+    const r = saveProvider(agent.miniDir, { id: p.id, name: p.name, baseURL: p.baseURL, ...patch });
+    if (!r.ok) return write(chalk.yellow('  ' + r.reason + '\n'));
+    applyProvider(r.provider);
+    await ensureCurrentModel();
+    return write(chalk.green('  已更新服务商 ') + r.provider.name + '\n');
+  }
+
+  async function delProvider(ref) {
+    if (!String(ref || '').trim()) return write(chalk.yellow('  用法：/provider del <编号 | 名称>\n'));
+    const hits = resolveProviders(ref);
+    if (hits.length !== 1) {
+      return write(chalk.yellow(hits.length ? '  编号或名称更精确些\n' : '  没有这个服务商：' + (ref || '') + '\n'));
+    }
+    const p = hits[0];
+    const r = deleteProvider(agent.miniDir, p.id);
+    if (!r.ok) return write(chalk.yellow('  ' + r.reason + '\n'));
+    await ensureCurrentModel();
+    return write(chalk.green('  已删除服务商 ') + p.name + '\n');
+  }
+
+  async function testProvider(ref) {
+    if (!String(ref || '').trim()) return write(chalk.yellow('  用法：/provider test <编号 | 名称>\n'));
+    const hits = resolveProviders(ref);
+    if (hits.length !== 1) {
+      return write(chalk.yellow(hits.length ? '  编号或名称更精确些\n' : '  没有这个服务商：' + (ref || '') + '\n'));
+    }
+    const p = hits[0];
+    write(chalk.dim('  测试 ' + p.baseURL + ' …\n'));
+    try {
+      const r = await listRemoteModels(p.baseURL, p.apiKey);
+      return write(chalk.green('  连接正常') + chalk.dim(' · ' + r.names.length + ' 个模型 · ' + r.ms + 'ms\n'));
+    } catch (err) {
+      return write(chalk.red('  连接失败：' + (err?.message || String(err)) + '\n'));
+    }
+  }
+
+  async function fetchProvider(ref) {
+    if (!String(ref || '').trim()) return write(chalk.yellow('  用法：/provider fetch <编号 | 名称>\n'));
+    const hits = resolveProviders(ref);
+    if (hits.length !== 1) {
+      return write(chalk.yellow(hits.length ? '  编号或名称更精确些\n' : '  没有这个服务商：' + (ref || '') + '\n'));
+    }
+    const p = hits[0];
+    write(chalk.dim('  拉取 ' + p.baseURL + ' …\n'));
+    try {
+      const r = await listRemoteModels(p.baseURL, p.apiKey);
+      const added = addModels(agent.miniDir, p.id, r.names);
+      if (!added.ok) return write(chalk.yellow('  ' + added.reason + '\n'));
+      await ensureCurrentModel();
+      return write(
+        chalk.green('  新增 ' + added.added + ' 个模型') +
+          chalk.dim(' · 接口共 ' + r.names.length + ' 个 · 现有 ' + added.total + ' 个\n')
+      );
+    } catch (err) {
+      return write(chalk.red('  拉取失败：' + (err?.message || String(err)) + '\n'));
+    }
+  }
+
   // ── 设置 ────────────────────────────────────────────────────
   function renderSettings() {
     const eff = limits(agent.miniDir);
@@ -358,46 +601,29 @@ export async function startRepl({ input = process.stdin, output = process.stdout
       return write('\n');
     }
     if (cmd === '/model') {
-      const reg = catalog(agent.miniDir);
-      const flat = [];
-      for (const p of reg.providers) for (const m of p.models) flat.push({ provider: p, model: m });
-      if (!flat.length) return write(chalk.dim('  还没有模型。用 bareloop setup，或到网页「设置 → 模型」添加。\n'));
-      if (!arg) {
-        write('\n' + chalk.bold('  模型') + chalk.dim('  /model <编号 | 模型名> 切换') + '\n');
-        for (const [i, it] of flat.entries()) {
-          const on = it.provider.id === agent.config.providerId && it.model.name === agent.config.model;
-          write(
-            '  ' +
-              (on ? chalk.green('●') + ' ' : '  ') +
-              chalk.dim('[' + (i + 1) + '] ') +
-              chalk.cyan(it.model.name) +
-              chalk.dim('  ' + it.provider.name) +
-              (it.model.context ? chalk.dim('  ' + it.model.context + ' 窗口') : '') +
-              '\n'
-          );
-        }
-        return write('\n');
-      }
-      const n = Number(arg);
-      let hit = Number.isInteger(n) && n >= 1 && n <= flat.length ? flat[n - 1] : null;
-      if (!hit) {
-        const slash = arg.indexOf('/');
-        const providerName = slash > 0 ? arg.slice(0, slash) : '';
-        const modelName = slash > 0 ? arg.slice(slash + 1) : arg;
-        const cands = flat.filter(
-          (it) => it.model.name === modelName && (!providerName || it.provider.name === providerName || it.provider.id === providerName)
-        );
-        if (cands.length > 1) {
-          write(chalk.yellow('  同名模型出现在多个服务商，带上服务商名：\n'));
-          for (const it of cands) write(chalk.dim('    ' + it.provider.name + '/' + it.model.name + '\n'));
-          return;
-        }
-        hit = cands[0] || null;
-      }
-      if (!hit) return write(chalk.yellow('  没有这个模型：' + arg + '\n'));
-      const r = await agent.setModel(hit.model.name, hit.provider.id);
-      if (!r.ok) return write(chalk.yellow('  ' + r.reason + '\n'));
-      return write(chalk.dim('  已切到 ' + hit.provider.name + ' · ' + hit.model.name + '\n'));
+      const flat = flatModels();
+      if (!flat.length) return write(chalk.dim('  还没有模型。用 /model add <id>，或到网页「设置 → 模型」添加。\n'));
+      if (!arg) return openPicker('');
+      const sub = arg.split(/\s+/)[0].toLowerCase();
+      if (sub === 'add') return addModel(arg.slice(3).trim());
+      if (sub === 'del' || sub === 'rm') return delModel(arg.slice(sub.length).trim());
+      if (sub === 'list' || sub === 'ls') return renderModels();
+      const hits = resolveModels(flat, arg);
+      if (!hits.length) return write(chalk.yellow('  没有这个模型：' + arg + '\n'));
+      if (hits.length === 1) return switchToModel(hits[0]);
+      return openPicker(arg);
+    }
+    if (cmd === '/provider') {
+      if (!arg) return renderProviders();
+      const sub = arg.split(/\s+/)[0].toLowerCase();
+      const rest = arg.slice(sub.length).trim();
+      if (sub === 'add') return addProvider(rest);
+      if (sub === 'set') return setProvider(rest);
+      if (sub === 'del' || sub === 'rm') return delProvider(rest);
+      if (sub === 'test') return testProvider(rest);
+      if (sub === 'fetch') return fetchProvider(rest);
+      if (sub === 'list' || sub === 'ls') return renderProviders();
+      return write(chalk.yellow('  /provider [add|set|del|test|fetch] …\n'));
     }
     if (cmd === '/set') return handleSet(arg);
     const guess = COMMANDS.find((k) => k.startsWith(cmd));
@@ -456,7 +682,65 @@ export async function startRepl({ input = process.stdin, output = process.stdout
     return { text: keep.join('\n').trim(), images };
   }
 
-  const promptText = () => chalk.cyan.bold('  › ');
+  /** Keep the terminal tab in step with the active model. */
+  function setTitle() {
+    if (!isTTY) return;
+    out.write('\x1b]0;bareloop · ' + (agent.config.model || '') + '\x07');
+  }
+
+  function shortModel(name) {
+    const s = String(name || '');
+    return s.length <= 42 ? s : s.slice(0, 20) + '…' + s.slice(-20);
+  }
+
+  function renderPicker(flat, query) {
+    const hits = query ? resolveModels(flat, query) : flat;
+    const LIMIT = 12;
+    write('\n' + chalk.bold('  选择模型') + chalk.dim('   编号直接切 · 关键字继续筛 · 回车取消') + '\n');
+    if (!hits.length) {
+      write(chalk.yellow('  没有匹配的模型\n'));
+      return;
+    }
+    let group = '';
+    for (const it of hits.slice(0, LIMIT)) {
+      const idx = flat.indexOf(it) + 1;
+      if (it.provider.id !== group) {
+        group = it.provider.id;
+        write('  ' + chalk.dim(it.provider.name) + '\n');
+      }
+      const on = it.provider.id === agent.config.providerId && it.model.name === agent.config.model;
+      write('    ' + chalk.dim('[' + idx + '] ') + (on ? chalk.green('● ') : '  ') + chalk.cyan(it.model.name) + '\n');
+    }
+    if (hits.length > LIMIT) write(chalk.dim('    … 还有 ' + (hits.length - LIMIT) + ' 个，继续输入关键字\n'));
+  }
+
+  function openPicker(query) {
+    const flat = flatModels();
+    if (!flat.length) {
+      write(chalk.dim('  还没有模型。用 /model add <id>，或到网页「设置 → 模型」添加。\n'));
+      return;
+    }
+    picker = { query: String(query || '') };
+    renderPicker(flat, picker.query);
+  }
+
+  async function switchToModel(hit) {
+    if (hit.provider.id === agent.config.providerId && hit.model.name === agent.config.model) {
+      return write(chalk.dim('  已经在用 ' + hit.model.name + '\n'));
+    }
+    const r = await agent.setModel(hit.model.name, hit.provider.id);
+    if (!r.ok) return write(chalk.yellow('  ' + r.reason + '\n'));
+    setTitle();
+    return write(chalk.dim('  已切到 ' + hit.provider.name + ' · ' + hit.model.name + '\n'));
+  }
+
+  const promptText = () => {
+    if (picker) {
+      return '  ' + chalk.dim('模型') + (picker.query ? ' ' + chalk.cyan(picker.query) : '') + chalk.cyan.bold(' › ');
+    }
+    return '  ' + chalk.dim(shortModel(agent.config.model)) + ' ' + chalk.cyan.bold('› ');
+  };
+
   function backToPrompt() {
     state.running = false; state.controller = null;
     if (state.closed) return;
@@ -466,7 +750,10 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   }
   async function handleLine(raw) {
     const text = raw.trim();
+
+    /* A pending approval owns the input line; drop any open picker. */
     if (awaiting) {
+      picker = null;
       const ok = /^(y|yes|是|好|允许|ok)$/i.test(text);
       agent.answerApproval(awaiting.id, ok);
       awaiting = null;
@@ -475,6 +762,45 @@ export async function startRepl({ input = process.stdin, output = process.stdout
       else { rl.setPrompt(promptText()); rl.prompt(true); }
       return;
     }
+
+    /* Model picker: a number switches, a keyword filters, empty cancels. */
+    if (picker) {
+      if (!text) {
+        picker = null;
+        write(chalk.dim('  已取消\n'));
+        return backToPrompt();
+      }
+      const flat = flatModels();
+      if (/^\d+$/.test(text)) {
+        const hit = flat[Number(text) - 1];
+        if (!hit) {
+          write(chalk.yellow('  没有这个编号\n'));
+          renderPicker(flat, picker.query);
+          return backToPrompt();
+        }
+        picker = null;
+        if (isTTY) write('\n');
+        await switchToModel(hit);
+        return backToPrompt();
+      }
+      if (text.startsWith('/')) {
+        picker = null;
+        if (isTTY) write('\n');
+        await handleCommand(text);
+        return backToPrompt();
+      }
+      const hits = resolveModels(flat, text);
+      if (hits.length === 1) {
+        picker = null;
+        if (isTTY) write('\n');
+        await switchToModel(hits[0]);
+        return backToPrompt();
+      }
+      picker.query = text;
+      renderPicker(flat, text);
+      return backToPrompt();
+    }
+
     if (!text) return backToPrompt();
     if (isTTY) write('\n');
     if (text.startsWith('/')) { await handleCommand(text); return backToPrompt(); }
@@ -529,7 +855,7 @@ export async function startRepl({ input = process.stdin, output = process.stdout
     const s = String(p || '');
     return s.startsWith(cwd + path.sep) ? s.slice(cwd.length + 1) : s;
   };
-  out.write('\n' + chalk.bold.cyan('  bareloop') + '   ' + chalk.cyan(config.model) + '\n');
+  out.write('\n' + chalk.bold.cyan('  bareloop') + '\n');
   out.write(chalk.dim('  ' + '─'.repeat(46)) + '\n');
   out.write(chalk.dim('  目录  ') + rel(today.dir) + '\n');
   out.write(chalk.dim('  笔记  ') + rel(agent.notebookFile || path.join(cwd, 'notebook')) + '\n');
@@ -542,17 +868,21 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   );
   if (session.legacy && session.legacy.converted) out.write(chalk.dim('  迁移  ') + '已把 ' + session.legacy.converted + ' 个旧格式会话转成追加日志' + '\n');
   out.write(chalk.dim('  命令  ') + COMMANDS.join(' ') + chalk.dim(' · Ctrl+C 中断') + '\n\n');
+  setTitle();
   rl.setPrompt(promptText());
   rl.prompt();
 }
 
 // ── src/index.js ──
-const setup = await runSetup();
-if (!setup.ok) {
-  process.exitCode = 1;
-} else {
-  startRepl().catch((err) => {
-    console.error(err);
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const setup = await runSetup();
+  if (!setup.ok) {
     process.exitCode = 1;
-  });
+  } else {
+    startRepl().catch((err) => {
+      console.error(err);
+      process.exitCode = 1;
+    });
+  }
 }

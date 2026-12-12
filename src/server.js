@@ -8,6 +8,7 @@ import { Agent } from './agent.js';
 import {
   loadConfig,
   catalog,
+  listRemoteModels,
   saveProvider,
   deleteProvider,
   saveModelEntry,
@@ -204,29 +205,6 @@ export function catalogPayload(miniDir) {
       })),
     })),
   };
-}
-
-/** GET {baseURL}/models with a short timeout; returns model ids. */
-async function remoteModels(baseURL, apiKey) {
-  const url = String(baseURL || '').replace(/\/+$/, '') + '/models';
-  const headers = apiKey ? { Authorization: 'Bearer ' + apiKey } : {};
-  const started = Date.now();
-  let res;
-  try {
-    res = await fetch(url, { headers, signal: AbortSignal.timeout(10000) });
-  } catch (err) {
-    const code = err?.cause?.code || err?.cause?.errors?.[0]?.code || '';
-    throw new Error('连不上接口' + (code ? '（' + code + '）' : '') + '：' + url);
-  }
-  if (!res.ok) throw new Error('接口返回 ' + res.status + '：' + (await res.text()).slice(0, 200));
-  const data = await res.json();
-  const rows = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
-  const names = rows
-    .map((m) => (typeof m === 'string' ? m : m?.id))
-    .map((s) => String(s || '').trim())
-    .filter(Boolean);
-  if (!names.length) throw new Error('接口没有返回模型列表');
-  return { names: [...new Set(names)], ms: Date.now() - started };
 }
 
 /** Fill in the stored key when the form left it blank. */
@@ -579,6 +557,42 @@ export class ServerState {
   }
 }
 
+/** True when a session matching the predicate is currently running. */
+function runningWith(state, match) {
+  for (const sid of state.runs.keys()) {
+    const a = state.agents.get(sid);
+    if (a && match(a)) return true;
+  }
+  return false;
+}
+
+/** After registry edits, reload the shared config and move sessions whose model vanished. */
+function resyncAgents(state, config, miniDir) {
+  try {
+    Object.assign(config, loadConfig({ miniDir }));
+  } catch {
+    /* Nothing usable is left; open sessions keep their last good config. */
+  }
+  const reg = catalog(miniDir);
+  const cur = reg.current;
+  for (const a of state.agents.values()) {
+    if (a.config.source !== 'env') {
+      const own = reg.providers.find((p) => p.id === a.config.providerId);
+      const missing = !own || !own.models.some((m) => m.name === a.config.model);
+      const p = cur && reg.providers.find((x) => x.id === cur.provider);
+      const m = p && p.models.find((x) => x.name === cur.model);
+      if (missing && m) {
+        a.config.model = m.name;
+        a.config.providerId = p.id;
+        a.config.providerName = p.name;
+        a.config.baseURL = p.baseURL;
+        a.config.apiKey = p.apiKey;
+      }
+    }
+    a.applySettings();
+  }
+}
+
 // ── routes ──
 export function createRouter({ config, state, miniDir, cwd, port, host, token, here }) {
   return async function handler(req, res) {
@@ -619,7 +633,6 @@ export function createRouter({ config, state, miniDir, cwd, port, host, token, h
       }
 
       if (req.method === 'POST' && p === '/api/providers') {
-        if (state.runs.size) return json(res, { ok: false, error: '有会话正在运行，先中断' }, 409);
         const body = await readJson(req);
         const r = saveProvider(miniDir, body);
         if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
@@ -634,17 +647,18 @@ export function createRouter({ config, state, miniDir, cwd, port, host, token, h
           config.apiKey = r.provider.apiKey;
           config.providerName = r.provider.name;
         }
-        return json(res, { ok: true, catalog: catalogPayload(miniDir) });
+        return json(res, { ok: true, provider: r.provider, catalog: catalogPayload(miniDir) });
       }
 
       if (req.method === 'POST' && p === '/api/providers/delete') {
         const body = await readJson(req);
         const id = String(body.id || '');
-        if ([...state.agents.values()].some((a) => a.config.providerId === id)) {
-          return json(res, { ok: false, error: '有会话正在使用这个服务商，先切到别的模型' }, 409);
+        if (runningWith(state, (a) => a.config.providerId === id)) {
+          return json(res, { ok: false, error: '有会话正在运行，先中断' }, 409);
         }
         const r = deleteProvider(miniDir, id);
         if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
+        resyncAgents(state, config, miniDir);
         return json(res, { ok: true, catalog: catalogPayload(miniDir) });
       }
 
@@ -652,6 +666,7 @@ export function createRouter({ config, state, miniDir, cwd, port, host, token, h
         const body = await readJson(req);
         const r = saveModelEntry(miniDir, String(body.provider || ''), body.model || {});
         if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
+        resyncAgents(state, config, miniDir);
         const a = state.focusedAgent();
         if (a) state.emit({ type: 'usage', session: a.session.id, usage: a.usage() });
         return json(res, { ok: true, catalog: catalogPayload(miniDir), usage: a ? a.usage() : null });
@@ -661,11 +676,12 @@ export function createRouter({ config, state, miniDir, cwd, port, host, token, h
         const body = await readJson(req);
         const providerId = String(body.provider || '');
         const name = String(body.model || '');
-        if ([...state.agents.values()].some((a) => a.config.providerId === providerId && a.config.model === name)) {
-          return json(res, { ok: false, error: '有会话正在使用这个模型，先切到别的模型' }, 409);
+        if (runningWith(state, (a) => a.config.providerId === providerId && a.config.model === name)) {
+          return json(res, { ok: false, error: '有会话正在运行，先中断' }, 409);
         }
         const r = deleteModelEntry(miniDir, providerId, name);
         if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
+        resyncAgents(state, config, miniDir);
         return json(res, { ok: true, catalog: catalogPayload(miniDir) });
       }
 
@@ -674,7 +690,7 @@ export function createRouter({ config, state, miniDir, cwd, port, host, token, h
         try {
           const { baseURL, apiKey } = endpointOf(miniDir, body);
           if (!baseURL) return json(res, { ok: false, error: '先填服务地址' }, 400);
-          const r = await remoteModels(baseURL, apiKey);
+          const r = await listRemoteModels(baseURL, apiKey);
           return json(res, { ok: true, count: r.names.length, ms: r.ms });
         } catch (err) {
           return json(res, { ok: false, error: err?.message || String(err) }, 400);
@@ -683,23 +699,29 @@ export function createRouter({ config, state, miniDir, cwd, port, host, token, h
 
       if (req.method === 'POST' && p === '/api/providers/fetch') {
         const body = await readJson(req);
-        const id = String(body.id || '');
-        if (!id) return json(res, { ok: false, error: '先保存服务商再拉取' }, 400);
         try {
           const { baseURL, apiKey } = endpointOf(miniDir, body);
-          const r = await remoteModels(baseURL, apiKey);
-          const added = addModels(miniDir, id, r.names);
-          if (!added.ok) return json(res, { ok: false, error: added.reason }, 400);
+          if (!baseURL) return json(res, { ok: false, error: '先填服务地址' }, 400);
+          const r = await listRemoteModels(baseURL, apiKey);
+          const id = String(body.id || '');
+          const saved = id ? catalog(miniDir).providers.find((p) => p.id === id) : null;
+          const have = new Set((saved?.models || []).map((m) => m.name));
           return json(res, {
             ok: true,
-            added: added.added,
-            total: added.total,
-            remote: r.names.length,
-            catalog: catalogPayload(miniDir),
+            ms: r.ms,
+            models: r.names.map((name) => ({ name, have: have.has(name) })),
           });
         } catch (err) {
           return json(res, { ok: false, error: err?.message || String(err) }, 400);
         }
+      }
+
+      if (req.method === 'POST' && p === '/api/providers/models/add') {
+        const body = await readJson(req);
+        const r = addModels(miniDir, String(body.provider || ''), body.names);
+        if (!r.ok) return json(res, { ok: false, error: r.reason }, 400);
+        resyncAgents(state, config, miniDir);
+        return json(res, { ok: true, added: r.added, total: r.total, catalog: catalogPayload(miniDir) });
       }
 
       if (req.method === 'POST' && p === '/api/approval') {

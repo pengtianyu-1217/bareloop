@@ -59,6 +59,9 @@ const PROGRESS_TOOLS = new Set(['write_file', 'edit_file']);
 // 一轮里最多压缩几次。这条线不是调节手段，是保险丝：正常收敛靠下面「折完变没变小」的判断，
 // 只有它反复折却不缩小时才靠这个数兜住，免得不缩的循环把每步都变成一次全段重建。
 const MAX_COMPACT_PER_RUN = 10;
+// 一次摘要吃多少字：超出的部分按块折，锚点跟着每块前移，绝不切掉头部还把锚点推到最后
+const COMPACT_CHUNK = 16000;
+const MAX_COMPACT_CHUNKS = 4;
 
 /**
  * 重复检测的签名：按工具语义归一，而不是按参数原文。
@@ -95,15 +98,29 @@ function costOf(u, price) {
 const SUMMARIZER =
   '你在压缩一段终端 agent 的对话记录。输出一段不超过 400 字的摘要，保留：用户的目标和约束、已经做了什么、关键决定和原因、产物的文件路径、还没做完的事。丢掉命令输出的细节、重复的尝试和客套话。只输出摘要正文。';
 
+/** 会话 id 解析：{ at: 创建时间, suffix: 撞车后缀 }；解析不出来给 null。 */
+function parseSessionId(id) {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z(?:-([a-z0-9]+))?$/.exec(String(id || ''));
+  if (!m) return null;
+  const at = new Date(m[1] + 'T' + m[2] + ':' + m[3] + ':' + m[4] + '.' + m[5] + 'Z');
+  return Number.isNaN(at.getTime()) ? null : { at, suffix: m[6] || '' };
+}
+
+/** 会话创建那天的本地日期（YYYY-MM-DD）；解析不出来给 null。 */
+export function sessionDay(id) {
+  const parsed = parseSessionId(id);
+  return parsed ? dayString(parsed.at) : null;
+}
+
 /** 会话 id 是去掉冒点的 ISO 时间（UTC）；转成本地时间当目录名，例如 15-35-28-676。 */
 function sessionDirName(id) {
-  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z(?:-([a-z0-9]+))?$/.exec(String(id || ''));
-  const at = m ? new Date(m[1] + 'T' + m[2] + ':' + m[3] + ':' + m[4] + '.' + m[5] + 'Z') : new Date(NaN);
-  if (Number.isNaN(at.getTime())) return String(id || 'session').replace(/[^\w-]/g, '-');
+  const parsed = parseSessionId(id);
+  if (!parsed) return String(id || 'session').replace(/[^\w-]/g, '-');
+  const at = parsed.at;
   const p = (n, w) => String(n).padStart(w || 2, '0');
   const stamp = p(at.getHours()) + '-' + p(at.getMinutes()) + '-' + p(at.getSeconds()) + '-' + p(at.getMilliseconds(), 3);
   // 撞过车的 id 带后缀：目录名也跟着带，否则同毫秒的两个会话会共用同一个产物目录
-  return m[6] ? stamp + '-' + m[6] : stamp;
+  return parsed.suffix ? stamp + '-' + parsed.suffix : stamp;
 }
 
 // 这里只放一轮里不会变的内容：system prompt 是前缀的第一条消息，改一个字，
@@ -126,8 +143,9 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
       ? '- Shell：Windows PowerShell 5.1。用 ; 串联命令；&& 在 5.1 里不可用。'
       : '- Shell：本机 ' + SHELL_LABEL + '。用 && 串联命令，管道和重定向都能用，按 POSIX shell 的写法来。',
     '- 启动目录：' + cwd + '（会话文件、记忆和笔记本文件夹都在这里）',
+    '- 「工作区」指上面那个 workspace 目录；启动目录只放程序、会话文件和记忆，任何产物都不往那里写。用户说「工作区」时不要理解成启动目录。',
     '- 工作区：' + workspaceDir + '，按日期分目录，日期下面再按会话分目录',
-    '- 当天目录：' + workDir + '（本会话专用，shell 的当前目录；相对路径的写入都落在这里）',
+    '- 本会话目录：' + workDir + '（本会话专用，shell 的当前目录；相对路径的写入都落在这里）',
     '- 会改磁盘或跑命令的工具（' + riskyNames + '）可能先等你点「允许」才执行，只读工具直接执行。没被批准时换一个不需要批准的办法，或者直接说明卡在哪。拒绝是一次正常结果。',
     '',
     '## 工具',
@@ -159,7 +177,7 @@ function buildSystemPrompt({ cwd, workspaceDir, notebookDir, memoryDir, day, wor
     '',
     '## 工作区',
     '- 工作区按日期分子目录，每天一个，目录名是 YYYY-MM-DD。',
-    '- 用户没有指定文件夹时，所有产物都放进当天目录，用相对路径写；工作区根目录只放日期目录。',
+    '- 用户没有指定文件夹时，所有产物都放进本会话目录，用相对路径写；工作区根目录只放日期目录。',
     '- 只有用户明确给出路径或目录名时，才按他给的来。',
     '- 要看工作区或启动目录里的东西，用 read_file（相对路径依次在当天目录、工作区、启动目录里找），或 shell 里用绝对路径。',
     '',
@@ -207,10 +225,34 @@ function describe(ev) {
   if (ev.type === 'assistant') {
     const m = ev.message || {};
     const calls = (m.tool_calls || []).map((c) => c.function?.name).join('、');
-    return '助手：' + (m.content || '') + (calls ? '（调用工具：' + calls + '）' : '');
+    // 正文可能是一整份文件：摘要用不到那么多，分块折叠也需要一个上界
+    const body = String(m.content || '').slice(0, 1500);
+    return '助手：' + body + (calls ? '（调用工具：' + calls + '）' : '');
   }
   if (ev.type === 'tool') return '工具结果：' + String(ev.content || '').slice(0, 300);
   return '';
+}
+
+/**
+ * 把待折叠的事件按 describe 出来的字数切块：事件不拆开，锚点才能整块前移。
+ * 超长时切文本会把最早那截悄悄丢掉——锚点已经越过它，之后再也带不上。
+ */
+function chunkEvents(events, maxChars) {
+  const groups = [];
+  let cur = [];
+  let size = 0;
+  for (const ev of events) {
+    const n = describe(ev).length + 1;
+    if (cur.length && size + n > maxChars) {
+      groups.push(cur);
+      cur = [];
+      size = 0;
+    }
+    cur.push(ev);
+    size += n;
+  }
+  if (cur.length) groups.push(cur);
+  return groups;
 }
 
 /**
@@ -277,9 +319,12 @@ export class Agent extends EventEmitter {
   /** 算出当天的工作目录，并重新读一遍记忆索引。 */
   async prepare() {
     this.day = dayString(new Date());
-    // 会话可以绑在用户指定的文件夹上（新建时选的）；没指定就还是 workspace/日期/会话
+    // 会话可以绑在用户指定的文件夹上（新建时选的）；没指定就还是 workspace/会话创建日/会话。
+    // 日期段按会话 id 里的创建时间算，不按今天：跨午夜续做时目录不能中途换一个，
+    // 否则前半夜写的产物留在旧目录，模型按提示词里的路径再也找不到。
     const pinned = String(this.session.meta?.workDir || '').trim();
-    this.workDir = pinned || path.join(this.workspaceDir, this.day, sessionDirName(this.session.id));
+    const day = sessionDay(this.session.id) || this.day;
+    this.workDir = pinned || path.join(this.workspaceDir, day, sessionDirName(this.session.id));
     // 记忆关掉就整段不碰：不读文件、不进提示词，索引里的内容也就不会让前缀缓存作废
     this.memoryIndex = this.memoryOn ? await readIndex(this.memoryDir) : '';
     // 一会话一本：路径只由会话 id 决定，跨天续做还是同一本，不用模型自己猜目录名。
@@ -434,17 +479,14 @@ export class Agent extends EventEmitter {
   async compact({ signal } = {}) {
     const events = this.session.events;
     const view = buildMessages(events, { keepRounds: this.keepRounds });
-    let from;
     let keepUser;
     let dropped;
     if (view.dropped.length) {
-      from = view.keepIndex;
       keepUser = -1;
       dropped = view.dropped;
     } else {
       const cut = foldPoint(events, view.keepIndex);
       if (cut == null) return { compacted: false, reason: '没有可以折叠的历史' };
-      from = cut;
       keepUser = view.keepUser;
       if (keepUser < 0) {
         for (let i = view.keepIndex; i < cut; i++) if (events[i].type === 'user') keepUser = i;
@@ -452,34 +494,60 @@ export class Agent extends EventEmitter {
       dropped = events.slice(view.keepIndex, cut);
     }
     if (!dropped.length) return { compacted: false, reason: '没有可以折叠的历史' };
-    let transcript = dropped.map(describe).filter(Boolean).join('\n');
-    if (transcript.length > 20000) transcript = '（更早的内容已省略）\n' + transcript.slice(-20000);
-    const prompt = [
-      view.summary ? '已有的摘要：\n' + view.summary : '',
-      '需要压缩的对话：\n' + transcript,
-      '请输出一段新的摘要，把已有摘要和上面的对话合并成一段。',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+    // 折叠区间的起点：摘要覆盖的是 [start, 末尾)。超长时不切文本——切掉头部却把锚点
+    // 前移到整段之后，等于把那截永久丢掉；改成按块折，每折一块锚点前移一块，
+    // 没折到的部分留在上下文里，下一次压缩接着折。
+    const start = view.dropped.length ? view.start : view.keepIndex;
+    const groups = chunkEvents(dropped, COMPACT_CHUNK);
+    let anchor = start;
+    let prev = view.summary;
+    let folded = 0;
     try {
-      const out = await streamChat({
-        config: this.config,
-        messages: [
-          { role: 'system', content: SUMMARIZER },
-          { role: 'user', content: prompt },
-        ],
-        signal,
-      });
-      if (out.usage) {
-        // 摘要这次调用也花钱，单独记一笔；摘要事件不进上下文
-        await this.session.append({ type: 'usage', model: this.config.model, usage: out.usage, timing: out.timing, source: 'compact' });
+      for (const group of groups.slice(0, MAX_COMPACT_CHUNKS)) {
+        const transcript = group.map(describe).filter(Boolean).join('\n');
+        if (!transcript.trim()) {
+          // 这一段只有 usage / rename 这类不进上下文的记录：锚点照样前移，不花模型调用
+          anchor += group.length;
+          const carry = prev || '（这一段只有记录性事件，没有可摘要的内容）';
+          await this.session.append({ type: 'summary', content: carry, from: anchor, ...(keepUser >= 0 ? { keepUser } : {}) });
+          prev = carry;
+          continue;
+        }
+        const prompt = [
+          prev ? '已有的摘要：\n' + prev : '',
+          '需要压缩的对话：\n' + transcript,
+          '请输出一段新的摘要，把已有摘要和上面的对话合并成一段。',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+        const out = await streamChat({
+          config: this.config,
+          messages: [
+            { role: 'system', content: SUMMARIZER },
+            { role: 'user', content: prompt },
+          ],
+          signal,
+        });
+        if (out.usage) {
+          // 摘要这次调用也花钱，单独记一笔；摘要事件不进上下文
+          await this.session.append({ type: 'usage', model: this.config.model, usage: out.usage, timing: out.timing, source: 'compact' });
+        }
+        const text = String(out.message.content || '').trim();
+        if (!text) {
+          if (folded) return { compacted: true, chars: prev.length };
+          return { compacted: false, reason: '模型没有返回摘要' };
+        }
+        anchor += group.length;
+        await this.session.append({ type: 'summary', content: text, from: anchor, ...(keepUser >= 0 ? { keepUser } : {}) });
+        prev = text;
+        folded += 1;
       }
-      const text = String(out.message.content || '').trim();
-      if (!text) return { compacted: false, reason: '模型没有返回摘要' };
-      await this.session.append({ type: 'summary', content: text, from, ...(keepUser >= 0 ? { keepUser } : {}) });
-      return { compacted: true, chars: text.length };
+      if (groups.length > MAX_COMPACT_CHUNKS) {
+        this.emit('notice', '待折叠的历史超过 ' + MAX_COMPACT_CHUNKS + ' 块，这一轮只折前 ' + MAX_COMPACT_CHUNKS + ' 块，剩下的留到下一次');
+      }
+      return { compacted: true, chars: prev.length };
     } catch (err) {
-      return { compacted: false, reason: err.message };
+      return folded ? { compacted: true, chars: prev.length } : { compacted: false, reason: err.message };
     }
   }
 
@@ -541,6 +609,7 @@ export class Agent extends EventEmitter {
   async newSession(workDir) {
     await this.session.create({ model: this.config.model, cwd: this.cwd, workDir });
     await this.prepare();
+    await this.freezeNotebookState(); // 新会话的笔记本名不可能已经存在
   }
 
   async listSessions() {
@@ -644,6 +713,7 @@ export class Agent extends EventEmitter {
     const hit = matches[0];
     await this.session.open(hit.id);
     await this.prepare();
+    await this.freezeNotebookState(); // 换了笔记本：提示词里「有没有内容」要按新会话重算
     return { ok: true, id: hit.id, title: this.session.title(), count: this.session.events.length, dir: this.workDir };
   }
 
@@ -765,6 +835,7 @@ export class Agent extends EventEmitter {
     let roundTools = 0;
     let readonlyStreak = 0;
     let noFinishRetry = 0;
+    let dirtySteps = 0; // 动过非只读工具的步数：只认真的碰过磁盘的一轮
     this.pendingNudge = null;
     // 收敛账：连续几步没有产物、同一个动作原样跑了几次。
     // 只盯只读工具会漏掉 shell：排查时几乎每步都在跑命令，正是最容易原地打转的形态。
@@ -859,12 +930,13 @@ export class Agent extends EventEmitter {
             this.emit('end', { done: Boolean(said), summary: text, auto: true, partial: true, limited: true });
             return;
           }
-          // 干了一轮活却一个产物都没有：先要求它落盘，最多给两次机会
-          if (!closing && noFinishRetry < 2) {
+          // 干了一轮活但没留下文件：只提醒一次，且明确允许「这轮本来就要回答」。
+          // 以前是强压两次落盘，纯对话里跑一条命令查证也会被逼出一份没人要的文件。
+          if (!closing && noFinishRetry < 1 && dirtySteps > 0) {
             noFinishRetry++;
-            this.emit('notice', '没有产物就结束了，要求它先落盘（第 ' + noFinishRetry + '/2 次）');
+            this.emit('notice', '动过磁盘但没有产物，问它一次：该落盘还是该直接给结论');
             this.pendingNudge =
-              '这一轮还没有写出任何文件。继续用工具把结果落盘，或者调用 finish 说清结论和卡在哪。';
+              '这一轮还没有写出文件。如果用户要的是文件、代码或文档，现在把它落盘；如果用户要的是回答或判断，直接把结论说出来，不用造文件。';
             continue;
           }
           if (said) {
@@ -935,25 +1007,31 @@ export class Agent extends EventEmitter {
           this.emit('tool_result', { name, result });
           const content = await this.fit(result, name, { signal });
           if (!deferWrite) await this.session.append({ type: 'tool', tool_call_id: call.id, content });
-          return { content };
+          return { content, ok: Boolean(result?.ok) };
         };
 
         // 只读工具之间没有依赖，可以并行；shell 和写入保持顺序，免得互相打架。
         const canParallel = prepared.length > 1 && prepared.every((p) => p.parsed && READONLY_TOOLS.has(p.name));
+        let outcomes;
         if (canParallel) {
-          const outcomes = await Promise.all(prepared.map((p) => runOne(p, true)));
+          outcomes = await Promise.all(prepared.map((p) => runOne(p, true)));
           // 按原始顺序落盘，保证 tool 消息和 tool_calls 的顺序对得上
           for (let i = 0; i < outcomes.length; i++) {
             if (outcomes[i].finish) continue;
             await this.session.append({ type: 'tool', tool_call_id: prepared[i].call.id, content: outcomes[i].content });
           }
         } else {
-          for (const p of prepared) await runOne(p, false);
+          outcomes = [];
+          for (const p of prepared) outcomes.push(await runOne(p, false));
         }
+        // 成败按结果算：失败的写入不算产物，否则一段对不上的 edit 也能把整轮标成完成
+        const okAt = (i) => outcomes[i]?.ok === true;
 
         // 这一轮的产出账：连续只读又没产物，就明确要求它先落盘再继续
         roundTools += prepared.length;
-        const stepWrote = prepared.some((p) => WRITE_TOOLS.has(p.name));
+        // 动过非只读工具的步数：只有真碰过磁盘的一轮，才值得提醒「还没有产物」
+        if (prepared.some((p) => !READONLY_TOOLS.has(p.name))) dirtySteps += 1;
+        const stepWrote = prepared.some((p, i) => WRITE_TOOLS.has(p.name) && okAt(i));
         if (stepWrote) {
           writesDone++;
           readonlyStreak = 0;
@@ -964,14 +1042,14 @@ export class Agent extends EventEmitter {
         }
         if (writesDone === 0 && readonlyStreak >= this.nudgeAfterReadonly) {
           readonlyStreak = 0;
-          this.emit('notice', '连续 ' + this.nudgeAfterReadonly + ' 步只有读取、还没有产物，要求它先落盘');
+          this.emit('notice', '连续 ' + this.nudgeAfterReadonly + ' 步只有读取、还没有产物，要求先给出结论或骨架');
           this.pendingNudge =
-            '已经连续 ' + this.nudgeAfterReadonly + ' 步只读、还没有写出任何文件。现在就把已有结论写成骨架文件（write_file），之后用 edit_file 逐段补充。';
+            '已经连续 ' + this.nudgeAfterReadonly + ' 步只读、还没有产出。如果是交付类任务，先把已有结论写成一版骨架文件（write_file），之后用 edit_file 逐段补充；如果这一轮要的是结论，就把它整理成回复。';
         }
 
         // ── 收敛账 ────────────────────────────────────────────
         // 有落盘就算有进展；没有落盘就记一步探索。shell 也算，排查就是靠 shell 原地打转的
-        const stepProgressed = prepared.some((p) => PROGRESS_TOOLS.has(p.name));
+        const stepProgressed = prepared.some((p, i) => PROGRESS_TOOLS.has(p.name) && okAt(i));
         if (stepProgressed) {
           exploreStreak = 0;
           decisionAsked = 0;

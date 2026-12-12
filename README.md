@@ -26,68 +26,6 @@ Linux / macOS 用第一条就够；没有 git 就下载 zip 解压，进目录 `
 
 没有 exe 也能跑：`node mini/index.js`（终端）、`node mini/server.js`（网页）。
 
-### 后台常驻（Windows）
-
-关掉窗口进程就没了。用隐藏窗口起，日志落到 `.mini/`：
-
-```powershell
-cd 你的仓库路径
-New-Item -ItemType Directory .mini -Force | Out-Null
-Start-Process 'C:\Program Files\nodejs\node.exe' `
-  -ArgumentList 'mini\server.js' `
-  -WorkingDirectory "$PWD" `
-  -RedirectStandardOutput "$PWD\.mini\server.out.log" `
-  -RedirectStandardError  "$PWD\.mini\server.err.log" `
-  -WindowStyle Hidden
-```
-
-日志用 `Get-Content .mini\server.err.log` 看（进程占着这个文件，不能删也不能改）。
-
-开机自启：把上面这段存成 `.ps1` 放进 `shell:startup`（Win+R 输入 `shell:startup` 打开）。
-
-### 后台常驻（Linux / macOS）
-
-```bash
-cd 你的仓库路径
-mkdir -p .mini
-nohup node mini/server.js > .mini/server.out.log 2>&1 &
-```
-
-开机自启交给 systemd，存成 `~/.config/systemd/user/bareloop.service`（`WorkingDirectory` 和 `ExecStart` 按实际路径改，node 路径用 `which node` 的结果）：
-
-```ini
-[Unit]
-Description=bareloop web
-
-[Service]
-WorkingDirectory=%h/bareloop
-ExecStart=/usr/bin/node mini/server.js
-Restart=on-failure
-
-[Install]
-WantedBy=default.target
-```
-
-```bash
-systemctl --user enable --now bareloop
-```
-
-日志用 `journalctl --user -u bareloop -f` 看。
-
-### 局域网访问
-
-```powershell
-$env:MINI_HOST='0.0.0.0'; $env:MINI_TOKEN='一段足够长的随机串'; npm run web
-```
-
-Linux / macOS 同一件事：
-
-```bash
-MINI_HOST=0.0.0.0 MINI_TOKEN='一段足够长的随机串' npm run web
-```
-
-绑非回环地址时要设 `MINI_TOKEN`：没设的话启动只打一句警告，同网段谁都能执行命令。访问地址是 `http://<本机IP>:8787/?token=<那串>`。跨网络访问用 Tailscale 或 frp，别把 8787 直接映射到公网。
-
 ## 启动
 
 | 双击 | 得到什么 |

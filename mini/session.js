@@ -337,6 +337,8 @@ export function buildMessages(events, { keepRounds = 8 } = {}) {
     // 保留区间的起点（绝对下标）：压缩时用它算下一个锚点
     keepIndex: starts[keptFrom] ?? events.length,
     keepUser,
+    // 折叠区间的起点（绝对下标）：摘要要覆盖的正是 [start, 锚点)
+    start: from,
   };
 }
 

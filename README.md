@@ -4,7 +4,7 @@
 
 ## 部署
 
-需要 Node 18.17 以上（内核用到 `AbortSignal.any`）。没有的话：`winget install OpenJS.NodeJS.LTS`
+需要 Node 18.17 以上（内核用到 `AbortSignal.any`）。Windows 没有的话：`winget install OpenJS.NodeJS.LTS`；Linux / macOS 用 nvm 或发行版的 nodejs，自带的一般偏旧。
 
 有 git 就用一行：
 
@@ -15,14 +15,18 @@ git clone https://github.com/pengtianyu-1217/bareloop; cd bareloop; npm install
 没有 git 的话，用 PowerShell 取 zip（装到 `%USERPROFILE%\bareloop-main`）：
 
 ```powershell
+
+Linux / macOS 用第一条就够；没有 git 就下载 zip 解压，进目录 `npm install`。
 $z="$env:TEMP\bareloop.zip"; iwr https://codeload.github.com/pengtianyu-1217/bareloop/zip/refs/heads/main -OutFile $z; Expand-Archive $z $env:USERPROFILE -Force; cd "$env:USERPROFILE\bareloop-main"; npm install
 ```
 
-`bareloop.exe` 和 `bareloop-web.cmd` 跟着仓库一起来，是提交进去的编译产物，不用自己编。`npm install` 只装 `chalk` 和 `yaml`，无传递依赖。
+`npm install` 只装 `chalk` 和 `yaml`，无传递依赖。
+
+`bareloop.exe` 和 `bareloop-web.cmd` 是跟着仓库来的编译产物，不用自己编——只有 Windows 能用。Linux / macOS 用 `bareloop.sh`，见下面「启动」。
 
 没有 exe 也能跑：`node mini/index.js`（终端）、`node mini/server.js`（网页）。
 
-### Windows 后台常驻
+### 后台常驻（Windows）
 
 关掉窗口进程就没了。用隐藏窗口起，日志落到 `.mini/`：
 
@@ -41,10 +45,44 @@ Start-Process 'C:\Program Files\nodejs\node.exe' `
 
 开机自启：把上面这段存成 `.ps1` 放进 `shell:startup`（Win+R 输入 `shell:startup` 打开）。
 
+### 后台常驻（Linux / macOS）
+
+```bash
+mkdir -p .mini
+nohup node mini/server.js > .mini/server.out.log 2>&1 &
+```
+
+开机自启交给 systemd，存成 `~/.config/systemd/user/bareloop.service`（`WorkingDirectory` 和 `ExecStart` 按实际路径改，node 路径用 `which node` 的结果）：
+
+```ini
+[Unit]
+Description=bareloop web
+
+[Service]
+WorkingDirectory=%h/bareloop
+ExecStart=/usr/bin/node mini/server.js
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user enable --now bareloop
+```
+
+日志用 `journalctl --user -u bareloop -f` 看。
+
 ### 局域网访问
 
 ```powershell
 $env:MINI_HOST='0.0.0.0'; $env:MINI_TOKEN='一段足够长的随机串'; npm run web
+```
+
+Linux / macOS 同一件事：
+
+```bash
+MINI_HOST=0.0.0.0 MINI_TOKEN='一段足够长的随机串' npm run web
 ```
 
 绑非回环地址时要设 `MINI_TOKEN`：没设的话启动只打一句警告，同网段谁都能执行命令。访问地址是 `http://<本机IP>:8787/?token=<那串>`。跨网络访问用 Tailscale 或 frp，别把 8787 直接映射到公网。
@@ -56,7 +94,7 @@ $env:MINI_HOST='0.0.0.0'; $env:MINI_TOKEN='一段足够长的随机串'; npm run
 | `bareloop.exe` | 终端界面 |
 | `bareloop-web.cmd` | 网页界面，浏览器自己打开（默认 http://127.0.0.1:8787） |
 
-命令行等价：
+命令行等价（Windows）：
 
 ```bash
 bareloop.exe               # 终端
@@ -65,7 +103,18 @@ bareloop.exe setup         # 重填模型服务
 bareloop.exe --dir D:\项目  # 数据写到别处
 ```
 
-端口上已经有一个 bareloop 在跑时，再双击只会打开它，不会起第二个。端口和绑定地址用 `MINI_PORT` / `MINI_HOST` 改。
+Linux / macOS：
+
+```bash
+./bareloop.sh               # 终端
+./bareloop.sh web           # 网页，起来后打开浏览器
+./bareloop.sh setup         # 重填模型服务
+./bareloop.sh --dir ~/项目   # 数据写到别处
+```
+
+`bareloop.sh` 和 exe 干的是同一件事：没有配置先问一遍。没有它也能跑：`npm start` / `npm run web`。
+
+端口上已经有一个 bareloop 在跑时，再启动一次只会打开它，不会起第二个。端口和绑定地址用 `MINI_PORT` / `MINI_HOST` 改。
 
 ## 配置
 

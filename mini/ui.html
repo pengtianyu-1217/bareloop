@@ -2246,7 +2246,7 @@
       c.addEventListener('click', function () { filesRel = p.rel; filesView.hidden = true; loadFiles(); });
       filesPathEl.appendChild(c);
     });
-    filesPathEl.title = String(root) + (filesRel ? '\\' + filesRel.split('/').join('\\') : '');
+    filesPathEl.title = String(root) + (filesRel ? sepOf(root) + filesRel.split('/').join(sepOf(root)) : '');
   }
 
   function fileRow(e) {
@@ -2361,6 +2361,9 @@
 
   // ── 选工作目录 ────────────────────────────────────────────
   var pickPath = '', pickHome = '', pickCwdDir = '';
+  // 拼子目录用哪个分隔符：由 /api/browse 回给界面，别自己假设（Linux 上是 /）
+  var pickSep = '/';
+  function sepOf(p) { return String(p).lastIndexOf('\\') >= 0 ? '\\' : '/'; }
 
   function openPick() {
     showPanel(pickPanel);
@@ -2372,14 +2375,14 @@
     if (panel.hidden && setPanel.hidden) scrim.hidden = true;
   }
 
-  function joinWin(base, name) { return String(base).replace(/[\\/]+$/, '') + '\\' + name; }
+  function joinPath(base, name) { return String(base).replace(/[\\/]+$/, '') + pickSep + name; }
 
   function renderPickPath() {
     var parts = String(pickPath).split(/[\\/]/).filter(Boolean);
     pickPathEl.innerHTML = '';
     var acc = '';
     parts.forEach(function (seg, i) {
-      acc = acc ? acc + '\\' + seg : seg;
+      acc = acc ? acc + pickSep + seg : seg;
       if (i) {
         var sep = node('span', 'sep');
         sep.textContent = '\u203A';
@@ -2391,7 +2394,7 @@
         pickPathEl.appendChild(b);
         return;
       }
-      var target = /^[A-Za-z]:$/.test(acc) ? acc + '\\' : acc;
+      var target = pickSep === '\\' && /^[A-Za-z]:$/.test(acc) ? acc + '\\' : acc;
       var c = node('button', 'crumb');
       c.type = 'button';
       c.textContent = seg;
@@ -2411,6 +2414,7 @@
         return;
       }
       pickPath = r.data.path || '';
+      pickSep = r.data.sep || sepOf(pickPath) || '/';
       pickHome = r.data.home || pickHome;
       pickCwdDir = r.data.cwd || pickCwdDir;
       renderPickPath();
@@ -2429,7 +2433,7 @@
         nm.textContent = name;
         row.appendChild(icon);
         row.appendChild(nm);
-        row.addEventListener('click', function () { loadPick(joinWin(pickPath, name)); });
+        row.addEventListener('click', function () { loadPick(joinPath(pickPath, name)); });
         pickList.appendChild(row);
       });
     });

@@ -17,6 +17,7 @@ import { runSetup } from './setup.js';
 import { visionModel } from './vision.js';
 import { decodeBuffer } from './util.js';
 import { exists, briefOf } from './util.js';
+import { IS_WIN } from './platform.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.MINI_PORT) || 8787;
@@ -352,7 +353,8 @@ async function readJson(req) {
 async function pickWorkDir(raw) {
   const s = String(raw || '').trim();
   if (!s) return { ok: true, dir: '' }; // 空 = 用默认存储
-  if (!path.isAbsolute(s)) return { ok: false, error: '工作目录要给绝对路径，例如 E:\\某个项目' };
+  if (!path.isAbsolute(s))
+    return { ok: false, error: '工作目录要给绝对路径，例如 ' + (IS_WIN ? 'E:\\某个项目' : '/home/你的名字/项目') };
   const dir = path.resolve(s);
   try {
     const st = await fs.stat(dir);
@@ -377,7 +379,8 @@ async function listDirs(raw) {
     .filter((e) => e.isDirectory())
     .map((e) => e.name)
     .sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
-  return { ok: true, path: dir, parent: path.dirname(dir), dirs, cwd, home: os.homedir() };
+  // sep 给界面拼子目录用：Windows 上是反斜杠，其余是斜杠。界面别自己假设
+  return { ok: true, path: dir, parent: path.dirname(dir), dirs, cwd, home: os.homedir(), sep: path.sep };
 }
 
 /** 把相对路径解析到 root 里面；越界（../ 或绝对路径）返回 null。 */

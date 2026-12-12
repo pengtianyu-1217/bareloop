@@ -34,8 +34,9 @@ class Program
         if (!File.Exists(entry))
             return Fail("找不到 " + entry + "\n安装不完整，重跑一次安装脚本。", false);
 
-        // 数据目录跟着生效目录走：双击时就是安装目录，命令行里就是你所在的目录
-        string workDir = Directory.GetCurrentDirectory();
+        // 数据目录锚在程序目录：双击、快捷方式、从别的目录调用都落在同一处，
+        // 整个文件夹拷走就能接着用。要换地方用 --dir。
+        string workDir = here;
         if (dir != null)
         {
             workDir = Path.GetFullPath(dir);
@@ -46,6 +47,27 @@ class Program
         if (node == null)
             return Fail("没找到 node。装一个 LTS：winget install OpenJS.NodeJS.LTS\n装完重开一个窗口再试。", false);
 
+        // 网页模式：端口上已经有服务就直接开浏览器，不再起第二个
+        // 否则第二次双击只会看到一个 EADDRINUSE 然后窗口就没了
+        string webUrl = null;
+        if (web)
+        {
+            string port = Environment.GetEnvironmentVariable("MINI_PORT");
+            if (port == null || port.Trim().Length == 0) port = "8787";
+            string host = Environment.GetEnvironmentVariable("MINI_HOST");
+            if (host == null || host.Trim().Length == 0 || host == "0.0.0.0" || host == "::") host = "127.0.0.1";
+            webUrl = "http://" + host + ":" + port + "/";
+            if (PortOpen(host, port))
+            {
+                Console.WriteLine();
+                Console.WriteLine("  " + port + " 端口上已经有一个 bareloop 在跑，直接开它：");
+                Console.WriteLine("  " + webUrl);
+                Console.WriteLine();
+                OpenBrowser(webUrl);
+                return 0;
+            }
+        }
+
         ProcessStartInfo psi = new ProcessStartInfo(node, "\"" + entry + "\"");
         psi.WorkingDirectory = workDir;
         psi.UseShellExecute = false;
@@ -54,20 +76,10 @@ class Program
         try { p = Process.Start(psi); }
         catch (Exception e) { return Fail("起不来：" + e.Message, false); }
 
-        if (web)
+        if (webUrl != null)
         {
-            string port = Environment.GetEnvironmentVariable("MINI_PORT");
-            if (port == null || port.Trim().Length == 0) port = "8787";
-            string host = Environment.GetEnvironmentVariable("MINI_HOST");
-            if (host == null || host.Trim().Length == 0 || host == "0.0.0.0" || host == "::") host = "127.0.0.1";
-            System.Threading.Thread.Sleep(1500);
-            try
-            {
-                ProcessStartInfo open = new ProcessStartInfo("http://" + host + ":" + port + "/");
-                open.UseShellExecute = true;
-                Process.Start(open);
-            }
-            catch { }
+            System.Threading.Thread.Sleep(1500); // 给服务一点时间把 8787 绑定上
+            OpenBrowser(webUrl);
         }
 
         p.WaitForExit();
@@ -77,8 +89,8 @@ class Program
     static void Help()
     {
         Console.WriteLine();
-        Console.WriteLine("  bareloop              终端里跑");
-        Console.WriteLine("  bareloop web          网页界面，起来后自动开浏览器");
+        Console.WriteLine("  bareloop              终端里跑（双击也是这个）");
+        Console.WriteLine("  bareloop web          网页界面，起来后自动开浏览器（同目录的 bareloop-web.cmd 双击就是这个）");
         Console.WriteLine("  bareloop --dir D:\\x  指定工作目录，产物和会话都生成在那里");
         Console.WriteLine("  bareloop --help       这份说明");
         Console.WriteLine();
@@ -95,6 +107,35 @@ class Program
         Console.Error.WriteLine();
         Pause();
         return 1;
+    }
+
+    // 端口上是不是已经有人在听（上一次双击留下的服务）
+    static bool PortOpen(string host, string port)
+    {
+        int n;
+        if (!int.TryParse(port, out n)) return false;
+        try
+        {
+            using (System.Net.Sockets.TcpClient c = new System.Net.Sockets.TcpClient())
+            {
+                IAsyncResult r = c.BeginConnect(host, n, null, null);
+                if (!r.AsyncWaitHandle.WaitOne(400)) return false;
+                c.EndConnect(r);
+                return true;
+            }
+        }
+        catch { return false; }
+    }
+
+    static void OpenBrowser(string url)
+    {
+        try
+        {
+            ProcessStartInfo open = new ProcessStartInfo(url);
+            open.UseShellExecute = true;
+            Process.Start(open);
+        }
+        catch { }
     }
 
     static string FindNode()

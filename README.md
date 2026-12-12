@@ -9,7 +9,7 @@
 ## 三步装上
 
 1. **Node 18.17 以上**（内核用了 `AbortSignal.any`）。没有的话：`winget install OpenJS.NodeJS.LTS`
-2. **一条命令装**：源码、依赖、启动器 `bareloop.exe` 都装好，并写进用户 PATH。
+2. **一条命令装**：在你想要的目录里开终端跑这一行，源码、依赖和启动器都落在**当前目录**下。
 
 ```powershell
 $f="$env:TEMP\bareloop-setup.ps1"; irm https://cdn.jsdelivr.net/gh/pengtianyu-1217/bareloop@main/install.ps1 -OutFile $f; & $f; Remove-Item $f
@@ -17,9 +17,9 @@ $f="$env:TEMP\bareloop-setup.ps1"; irm https://cdn.jsdelivr.net/gh/pengtianyu-12
 
 两点都是踩过的：**先下载再执行**，因为脚本带 UTF-8 BOM（不带的话 Windows PowerShell 按 ANSI 读，中文全乱），而 `irm … | iex` 会把 BOM 当成命令名、`param()` 跟着失效；**用 jsDelivr 而不是 raw.githubusercontent.com**，后者在国内常年超时（实测 20 秒无响应，jsDelivr 679 毫秒返回）。
 
-默认装在 `%LOCALAPPDATA%\bareloop`；再跑一次就是更新——代码覆盖，`.mini/`、`workspace/`、`notebook/`、`memory/` 不动。可选参数：`-Dir <目录>`、`-NoPath`、`-Local`（用当前目录的源码装）。
+跑完当前目录下多一个 `bareloop/`：`mini/`、`docs/`、`node_modules/`，加上两个入口 `bareloop.exe`（9 KB）和 `bareloop-web.cmd`。再跑一次是更新——代码覆盖，`.mini/`、`workspace/`、`notebook/`、`memory/` 不动。可选参数：`-Dir <目录>`、`-Local`（用当前目录的源码装）、`-Path`（顺手把安装目录加进用户 PATH）。
 
-3. **配模型**（下一节），然后 `bareloop`。
+3. **配模型**（下一节），然后双击 `bareloop.exe`。
 
 不想跑脚本，手动也是三行：
 
@@ -40,7 +40,7 @@ $env:MINI_API_KEY='你的密钥'
 $env:MINI_MODEL='支持工具调用的模型名'
 ```
 
-**b. 网页界面里填**：`bareloop web` → 设置面板「模型服务」，存到 `.mini/provider.json`（权限 600）。改模型时可以留空密钥，沿用上次的。
+**b. 网页界面里填**：双击 `bareloop-web.cmd` → 设置面板「模型服务」，存到 `.mini/provider.json`（权限 600）。改模型时可以留空密钥，沿用上次的。这条路要有配置才进得去——完全没有模型配置时服务直接退出，所以第一次走 a 或 c。
 
 **c. 读本机 MiniMax 配置**：`~/.minimax/config.yaml` 里 `custom_provider` 下由 `MINI_PROVIDER` 指定的一段（默认 `commandcode`），路径可用 `MINI_CONFIG` 改。
 
@@ -48,15 +48,26 @@ $env:MINI_MODEL='支持工具调用的模型名'
 
 ## 启动
 
+安装目录里有两个入口，名字就是答案：
+
+| 双击 | 得到什么 |
+| --- | --- |
+| `bareloop.exe` | 终端界面（等宽字体的 REPL），`/set` `/sessions` `/history` `/exit` 都在这里 |
+| `bareloop-web.cmd` | 网页界面，浏览器自己打开（默认 http://127.0.0.1:8787） |
+
+命令行等价写法：
+
 ```bash
-bareloop                 # 终端 REPL
-bareloop web             # 网页界面 http://127.0.0.1:8787，起来后自动开浏览器
-bareloop --dir D:\项目    # 指定工作目录
+bareloop.exe              # 终端
+bareloop.exe web          # 网页，起来后自动开浏览器
+bareloop.exe --dir D:\项目 # 数据写到别处
 ```
 
-`workspace/`、`notebook/`、`memory/`、`.mini/` 都生成在**生效的工作目录**里：双击 exe 时是安装目录，命令行调用时是你所在的目录，给了 `--dir` 就以它为准。终端里 `/set` 改运行参数、`/sessions` 切会话、`/history` 看回放，`Ctrl+C` 只中断当前这一轮。
+`bareloop.exe` 是 9 KB 的转发桩：找 `node.exe` → 起 `mini/index.js` 或 `mini/server.js` → 等它退出。它**不是** Node 运行时（那种单文件要 100 MB），所以改内核代码不用重编它；`launcher/bareloop.cs` 是它的源码，安装脚本用系统自带的 `csc.exe` 现场编译，平时不用碰。缺 `csc.exe` 时等价命令是 `node mini/index.js` 和 `node mini/server.js`。
 
-启动器只负责找 node 和转发，改内核代码不用重新编译它；没装成 exe 时（缺 `csc.exe`）等价命令是 `node mini/index.js` 和 `node mini/server.js`。
+`workspace/`、`notebook/`、`memory/`、`.mini/` 都在**程序所在目录**：双击、快捷方式、从别的目录调用都一样，整个文件夹拷走就能接着用；`--dir` 可以把数据写到别处。终端里 `Ctrl+C` 只中断当前这一轮。
+
+网页模式先探端口：那个端口上已经有一个 bareloop 在跑就直接开它，不会再起第二个（否则第二次双击只会看到 `EADDRINUSE` 一闪而过）。exe 没有代码签名，首次运行 Windows 会提示「未知发布者」，选「仍要运行」。
 
 ## 实现上的取舍
 

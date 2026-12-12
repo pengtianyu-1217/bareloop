@@ -5,6 +5,7 @@ import { Agent } from './agent.js';
 import { loadConfig } from './config.js';
 import { createLineRenderer } from './render.js';
 import { oneLine, briefOf } from './util.js';
+import { DEFAULTS, RULES, limits, saveSettings } from './settings.js';
 
 const FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const ICON = {
@@ -16,7 +17,43 @@ const ICON = {
   web_search: '⌕', fetch_url: '↗',
   finish: '✔',
 };
-const COMMANDS = ['/new', '/sessions', '/resume', '/history', '/exit'];
+const COMMANDS = ['/new', '/sessions', '/resume', '/history', '/set', '/exit'];
+
+// 终端里能改的设置：只有运行参数。theme/accent 是网页外观，模型地址密钥在 .mini/provider.json，
+// 都不从这里改
+const SETTINGS_UI = [
+  ['maxSteps', '单轮步数上限'],
+  ['maxWallMin', '单轮墙钟（分钟）'],
+  ['compactTokens', '上下文压缩阈值'],
+  ['keepRounds', '压缩后保留轮数'],
+  ['nudgeAfterReadonly', '连续只读几步后要求落盘'],
+  ['checkpointSteps', '几步没产物要求先判断'],
+  ['repeatLimit', '同一动作重复几次算无效'],
+  ['approvalTimeout', '等审批（秒）'],
+  ['filterMinTokens', '结果过滤门槛（token）'],
+  ['filterMaxCalls', '每轮最多过滤几次'],
+  ['filterOff', '关掉结果过滤'],
+  ['memoryOn', '跨会话记忆'],
+  ['visionModel', '看图模型'],
+];
+const ON = new Set(['on', 'true', '1', '开', '是']);
+const OFF = new Set(['off', 'false', '0', '关', '否']);
+
+const fmtValue = (v) => (typeof v === 'boolean' ? (v ? 'on' : 'off') : v === '' ? '（默认）' : String(v));
+
+/** 把终端里输的文本变成设置值；数值范围不在这里卡，交给 settings.js 的 RULES。 */
+function parseSetting(key, raw) {
+  const text = String(raw).trim();
+  if (key === 'filterOff' || key === 'memoryOn') {
+    const t = text.toLowerCase();
+    if (ON.has(t)) return { value: true };
+    if (OFF.has(t)) return { value: false };
+    return { error: key + ' 只认 on / off' };
+  }
+  if (key === 'visionModel') return { value: text };
+  if (text === '') return { error: key + ' 要一个数字' };
+  return { value: Number(text) };
+}
 
 const timeOf = (ts) => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); };
 // 会话文件里 tool_calls 的 arguments 是原始 JSON 字符串，取摘要前先解一次，解不开就当没有
@@ -161,6 +198,53 @@ export async function startRepl({ input = process.stdin, output = process.stdout
   }
   const say = (color, label, text) => write(color(label + '│ ') + oneLine(text, 200) + '\n');
 
+  // ── 设置 ────────────────────────────────────────────────────
+  function renderSettings() {
+    const eff = limits(agent.miniDir);
+    write('\n' + chalk.bold('  设置') + chalk.dim('   /set 键=值 改一项 · /set reset 键 回默认') + '\n');
+    for (const [key, label] of SETTINGS_UI) {
+      const rule = RULES[key];
+      const range = rule ? rule.min + '~' + rule.max : key === 'visionModel' ? '文本' : 'on / off';
+      const src = eff.sources[key] || 'default';
+      const tag = src === 'env' ? chalk.yellow('环境变量') : src === 'file' ? chalk.cyan('已改') : chalk.dim('默认');
+      write(
+        '  ' +
+          chalk.cyan(key + '=' + fmtValue(eff[key])) +
+          chalk.dim(' · ' + label + ' · ' + range + ' · ') +
+          tag +
+          '\n'
+      );
+    }
+    return write('\n');
+  }
+
+  function handleSet(arg) {
+    const text = String(arg || '').trim();
+    if (!text) return renderSettings();
+    const reset = /^reset\b/i.test(text);
+    const body = reset ? text.replace(/^reset\b/i, '').trim() : text;
+    const eq = body.indexOf('=');
+    if (!reset && eq < 0) return write(chalk.yellow('  用法：/set 键=值（/set 看全部，/set reset 键 回默认）\n'));
+    const key = (reset ? body : body.slice(0, eq)).trim();
+    if (!SETTINGS_UI.some(([k]) => k === key)) {
+      return write(chalk.yellow('  没有这项：' + (key || '（空）') + '\n') + chalk.dim('  可改：' + SETTINGS_UI.map(([k]) => k).join(' ') + '\n'));
+    }
+    let value;
+    if (reset) value = DEFAULTS[key];
+    else {
+      const parsed = parseSetting(key, body.slice(eq + 1));
+      if (parsed.error) return write(chalk.yellow('  ' + parsed.error + '\n'));
+      value = parsed.value;
+    }
+    const r = saveSettings(agent.miniDir, { [key]: value });
+    if (!r.ok) return write(chalk.yellow('  没存上：' + r.reason + '\n'));
+    agent.applySettings(); // 步数上限、过滤开关、工具集当场更新，不用等下一轮开头
+    const eff = limits(agent.miniDir);
+    write(chalk.green('  已设 ') + key + ' = ' + fmtValue(value) + (reset ? chalk.dim('（回默认）') : '') + '\n');
+    if (eff.sources[key] === 'env') write(chalk.yellow('  这一项被环境变量钉住，实际仍按 ' + fmtValue(eff[key]) + ' 生效\n'));
+    return write(chalk.dim('  下一轮开始生效\n'));
+  }
+
   function renderRounds(list, offset) {
     for (const [i, round] of list.entries()) {
       write(chalk.dim('  ── 第 ' + (offset + i + 1) + ' 轮 · ' + timeOf(round[0]?.ts) + ' ──\n'));
@@ -216,6 +300,7 @@ export async function startRepl({ input = process.stdin, output = process.stdout
       renderRounds(all.slice(-3), Math.max(0, all.length - 3));
       return write('\n');
     }
+    if (cmd === '/set') return handleSet(arg);
     const guess = COMMANDS.find((k) => k.startsWith(cmd));
     write(chalk.yellow('  未知命令：' + cmd + (guess ? '，你是不是想输入 ' + guess + '？' : '') + '\n') + chalk.dim('  可用：' + COMMANDS.join(' · ') + '\n'));
   }

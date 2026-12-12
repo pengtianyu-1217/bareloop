@@ -40,7 +40,7 @@ export const DEFAULTS = {
 };
 
 /** 数值项的取值范围：界面能填，上下限留出可用空间。 */
-const RULES = {
+export const RULES = {
   maxSteps: { min: 1, max: 500 },
   maxWallMin: { min: 1, max: 240 },
   compactTokens: { min: 4000, max: 1000000 },

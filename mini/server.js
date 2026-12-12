@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { Agent } from './agent.js';
 import { loadConfig, listModels, readSavedModel, readProviderOverride, saveProviderOverride, saveModel, readPricing, savePricing, readApproval } from './config.js';
 import { readSettings, saveSettings, limits, DEFAULTS } from './settings.js';
+import { runSetup } from './setup.js';
 import { visionModel } from './vision.js';
 import { decodeBuffer } from './util.js';
 import { exists, briefOf } from './util.js';
@@ -35,6 +36,10 @@ let focused = null; // 界面当前盯着的会话
 let seq = 0;
 
 const MINI_DIR = path.join(cwd, '.mini');
+
+// 第一次跑：先把模型配置问齐，否则网页起来了也没有模型可用
+const setup = await runSetup({ miniDir: MINI_DIR });
+if (!setup.ok) process.exit(1);
 
 let config;
 try {

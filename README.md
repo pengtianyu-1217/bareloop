@@ -12,10 +12,10 @@
 2. **一条命令装**：在你想要的目录里开终端跑这一行，源码、依赖和启动器都落在**当前目录**下。
 
 ```powershell
-$f="$env:TEMP\bareloop-setup.ps1"; irm https://cdn.jsdelivr.net/gh/pengtianyu-1217/bareloop@main/install.ps1 -OutFile $f; & $f; Remove-Item $f
+$z="$env:TEMP\bareloop.zip";$d="$env:TEMP\bareloop-src";ri $d -Recurse -Force -EA 0;irm https://codeload.github.com/pengtianyu-1217/bareloop/zip/refs/heads/main -OutFile $z;Expand-Archive $z $d -Force;& "$d\bareloop-main\install.ps1" -Local;ri $z,$d -Recurse -Force -EA 0
 ```
 
-两点都是踩过的：**先下载再执行**，因为脚本带 UTF-8 BOM（不带的话 Windows PowerShell 按 ANSI 读，中文全乱），而 `irm … | iex` 会把 BOM 当成命令名、`param()` 跟着失效；**用 jsDelivr 而不是 raw.githubusercontent.com**，后者在国内常年超时（实测 20 秒无响应，jsDelivr 679 毫秒返回）。
+这一行取的是仓库压缩包，再把包里的 `install.ps1` 跑起来（`-Local` 用包里的源码，不再重新下载一次），拿到的永远是 `main` 最新提交。几点都是踩过的：**先落到文件再执行**，脚本带 UTF-8 BOM（不带的话 Windows PowerShell 按 ANSI 读，中文全乱），而 `irm … | iex` 会把 BOM 当成命令名、`param()` 跟着失效；**不走 jsDelivr**，它的 `@main` 分支解析缓存 12 小时，推完新提交还在发旧脚本（分支和文件级 purge 两轮都没用，实测仍是旧版），发出去的命令就会按上一版的行为装；`raw.githubusercontent.com` 在国内常年超时（实测 20 秒无响应），codeload 实测 1.9 秒 / 196 KB。整条空目录实测 4.2 秒，临时文件自己删掉。
 
 跑完当前目录下多一个 `bareloop/`：`mini/`、`docs/`、`node_modules/`，加上两个入口 `bareloop.exe`（9 KB）和 `bareloop-web.cmd`。再跑一次是更新——代码覆盖，`.mini/`、`workspace/`、`notebook/`、`memory/` 不动。可选参数：`-Dir <目录>`、`-Local`（用当前目录的源码装）、`-Path`（顺手把安装目录加进用户 PATH）。
 

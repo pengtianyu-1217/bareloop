@@ -4,7 +4,7 @@
 
 ## 部署
 
-需要 Node 18.17 以上（内核用到 `AbortSignal.any`）。Windows 没有的话：`winget install OpenJS.NodeJS.LTS`；Linux / macOS 用 nvm 或发行版的 nodejs，自带的一般偏旧。
+需要 Node 18.17 以上（内核用到 `AbortSignal.any`）。没有 Node：Windows 用 `winget install OpenJS.NodeJS.LTS`；Linux / macOS 用 nvm 或发行版包管理器装，自带的常常偏旧。
 
 有 git 就用一行：
 
@@ -15,10 +15,10 @@ git clone https://github.com/pengtianyu-1217/bareloop; cd bareloop; npm install
 没有 git 的话，用 PowerShell 取 zip（装到 `%USERPROFILE%\bareloop-main`）：
 
 ```powershell
-
-Linux / macOS 用第一条就够；没有 git 就下载 zip 解压，进目录 `npm install`。
 $z="$env:TEMP\bareloop.zip"; iwr https://codeload.github.com/pengtianyu-1217/bareloop/zip/refs/heads/main -OutFile $z; Expand-Archive $z $env:USERPROFILE -Force; cd "$env:USERPROFILE\bareloop-main"; npm install
 ```
+
+Linux / macOS 用第一条就够；没有 git 就下载 zip 解压，进目录 `npm install`。
 
 `npm install` 只装 `chalk` 和 `yaml`，无传递依赖。
 
@@ -48,6 +48,7 @@ Start-Process 'C:\Program Files\nodejs\node.exe' `
 ### 后台常驻（Linux / macOS）
 
 ```bash
+cd 你的仓库路径
 mkdir -p .mini
 nohup node mini/server.js > .mini/server.out.log 2>&1 &
 ```
@@ -130,7 +131,7 @@ Linux / macOS：
 
 填错了重来，三个办法改的都是这一份：
 
-- `bareloop setup`：重问一遍，方括号里是现在生效的值，只改要改的那项
+- `bareloop setup`（Linux / macOS 上是 `./bareloop.sh setup`）：重问一遍，方括号里是现在生效的值，只改要改的那项
 - 网页「设置 → 模型服务」
 - 删掉 `.mini/provider.json` 再启动，等于从来没配过
 
